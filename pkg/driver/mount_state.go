@@ -27,6 +27,9 @@ type mountState struct {
 	// PodMounts lists the publish paths that are mounts of their own, each
 	// with the mount service that started it.
 	PodMounts map[string]string `json:"podMounts,omitempty"`
+	// QuotaFailed lists the pod mounts that got no quota and could not be
+	// stopped either. They are kept even before a publish succeeds.
+	QuotaFailed []string `json:"quotaFailed,omitempty"`
 }
 
 func mountStateName(volumeID string) string {
@@ -58,6 +61,9 @@ func (ns *NodeServer) saveMountState(vol *Volume) error {
 			state.PodMounts = make(map[string]string)
 		}
 		state.PodMounts[path.(string)] = pm.(*podMount).mountEndpoint
+		if pm.(*podMount).quotaFailed {
+			state.QuotaFailed = append(state.QuotaFailed, path.(string))
+		}
 		return true
 	})
 
@@ -173,7 +179,8 @@ func (ns *NodeServer) restoreMountState(listMounts func() (map[string]string, er
 		}
 		for target, mountEndpoint := range state.PodMounts {
 			target = filepath.Clean(target)
-			if _, ok := published[target]; !ok {
+			quotaFailed := slices.Contains(state.QuotaFailed, target) && mounts[target] != ""
+			if _, ok := published[target]; !ok && !quotaFailed {
 				continue
 			}
 			unmounter, err := ns.existingMountUnmounter(state.VolumeID, target, mountEndpoint)
@@ -184,6 +191,7 @@ func (ns *NodeServer) restoreMountState(listMounts func() (map[string]string, er
 				unmounter:     unmounter,
 				mountEndpoint: mountEndpoint,
 				localSocket:   GetLocalSocket(ns.Driver.volumeSocketDir, podMountName(state.VolumeID, target)),
+				quotaFailed:   quotaFailed,
 			})
 		}
 		ns.volumes.Store(state.VolumeID, vol)
