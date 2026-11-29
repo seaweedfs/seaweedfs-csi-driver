@@ -62,6 +62,16 @@ func (c *Client) Unmount(req *UnmountRequest) (*UnmountResponse, error) {
 	return &resp, nil
 }
 
+// Mounted asks the mount service whether it holds a mount of a volume at a
+// target. A mount service that predates the request answers with an error.
+func (c *Client) Mounted(req *MountedRequest) (*MountedResponse, error) {
+	var resp MountedResponse
+	if err := c.doPost("/mounted", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
 func (c *Client) doPost(path string, payload any, out any) error {
 	body := &bytes.Buffer{}
 	if err := json.NewEncoder(body).Encode(payload); err != nil {

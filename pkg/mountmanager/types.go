@@ -25,6 +25,19 @@ type UnmountRequest struct {
 // UnmountResponse is the response of a successful unmount request.
 type UnmountResponse struct{}
 
+// MountedRequest asks whether the service holds a mount of a volume at a
+// target.
+type MountedRequest struct {
+	VolumeID   string `json:"volumeId"`
+	TargetPath string `json:"targetPath"`
+}
+
+// MountedResponse tells whether the service runs a weed mount process for
+// the volume at the target.
+type MountedResponse struct {
+	Mounted bool `json:"mounted"`
+}
+
 // ErrorResponse is returned when the mount service encounters a failure.
 type ErrorResponse struct {
 	Error string `json:"error"`

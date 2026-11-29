@@ -353,3 +353,51 @@ func TestMountDropsExitedMountSharingItsResources(t *testing.T) {
 		t.Fatalf("started %d weed mounts, want 1", n)
 	}
 }
+
+// A node plugin asks Mounted to tell this service's mounts from those of
+// another mount service. Only a running mount of the volume at the target
+// counts.
+func TestMountedTellsTheServicesOwnMounts(t *testing.T) {
+	withSleepProcesses(t)
+	m := NewManager(Config{})
+	dir := t.TempDir()
+	req := newMountRequest(dir, "vol-1", "a")
+	mounted := func(volumeID, target string) bool {
+		t.Helper()
+		resp, err := m.Mounted(&MountedRequest{VolumeID: volumeID, TargetPath: target})
+		if err != nil {
+			t.Fatalf("mounted %s at %s: %v", volumeID, target, err)
+		}
+		return resp.Mounted
+	}
+
+	if mounted("vol-1", req.TargetPath) {
+		t.Fatal("a target that was never mounted is reported as mounted")
+	}
+	if _, err := m.Mount(req); err != nil {
+		t.Fatalf("mount: %v", err)
+	}
+	if !mounted("vol-1", req.TargetPath+"/") {
+		t.Fatal("the running mount is not reported")
+	}
+	if mounted("vol-2", req.TargetPath) {
+		t.Fatal("the mount is reported for another volume")
+	}
+	if mounted("vol-1", filepath.Join(dir, "elsewhere")) {
+		t.Fatal("the mount is reported at another target")
+	}
+
+	// An exited mount stays tracked until its cleanup has finished.
+	entry := m.getMount(req.TargetPath)
+	_ = entry.process.cmd.Process.Kill()
+	<-entry.process.exited
+	if mounted("vol-1", req.TargetPath) {
+		t.Fatal("an exited mount is reported as mounted")
+	}
+
+	for _, bad := range []*MountedRequest{nil, {TargetPath: req.TargetPath}, {VolumeID: "vol-1"}} {
+		if _, err := m.Mounted(bad); err == nil {
+			t.Fatalf("accepted the incomplete request %+v", bad)
+		}
+	}
+}
