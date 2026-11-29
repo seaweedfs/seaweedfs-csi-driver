@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/seaweedfs/seaweedfs-csi-driver/pkg/mountmanager"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 )
 
@@ -19,6 +20,10 @@ type mountState struct {
 	Context      map[string]string `json:"volumeContext"`
 	ReadOnly     bool              `json:"readOnly"`
 	PublishPaths map[string]bool   `json:"publishPaths,omitempty"`
+	// MountEndpoint is the mount service that started the staging mount.
+	// A record written before this field existed has none, and neither
+	// has the record of a mount that was adopted without a record.
+	MountEndpoint string `json:"mountEndpoint,omitempty"`
 }
 
 func mountStateName(volumeID string) string {
@@ -34,11 +39,12 @@ func (ns *NodeServer) saveMountState(vol *Volume) error {
 		return nil
 	}
 	state := mountState{
-		VolumeID:     vol.VolumeId,
-		StagingPath:  vol.StagedPath,
-		Context:      vol.volContext,
-		ReadOnly:     vol.readOnly,
-		PublishPaths: make(map[string]bool),
+		VolumeID:      vol.VolumeId,
+		StagingPath:   vol.StagedPath,
+		Context:       vol.volContext,
+		ReadOnly:      vol.readOnly,
+		PublishPaths:  make(map[string]bool),
+		MountEndpoint: vol.mountEndpoint,
 	}
 	vol.publishPaths.Range(func(path, readOnly any) bool {
 		state.PublishPaths[path.(string)] = readOnly.(bool)
@@ -58,6 +64,16 @@ func (ns *NodeServer) saveMountState(vol *Volume) error {
 		return err
 	}
 	return os.Rename(f.Name(), filepath.Join(dir, mountStateName(vol.VolumeId)))
+}
+
+// validRecordedEndpoint reports whether a record names no mount service, or
+// one that a client can be built for.
+func validRecordedEndpoint(endpoint string) bool {
+	if endpoint == "" {
+		return true
+	}
+	_, err := mountmanager.NewClient(endpoint)
+	return err == nil
 }
 
 func (ns *NodeServer) removeMountState(volumeID string) error {
@@ -104,7 +120,8 @@ func (ns *NodeServer) restoreMountState(listMounts func() (map[string]string, er
 		var state mountState
 		if err := json.Unmarshal(data, &state); err != nil || state.VolumeID == "" ||
 			state.StagingPath == "" ||
-			entry.Name() != mountStateName(state.VolumeID) || state.Context == nil {
+			entry.Name() != mountStateName(state.VolumeID) || state.Context == nil ||
+			!validRecordedEndpoint(state.MountEndpoint) {
 			glog.Warningf("mount state: invalid record %s", entry.Name())
 			continue
 		}
@@ -123,7 +140,7 @@ func (ns *NodeServer) restoreMountState(listMounts func() (map[string]string, er
 			// recreate a staging mount from a record alone.
 			continue
 		}
-		vol, err := ns.rebuildVolumeFromStaging(state.VolumeID, stagingPath)
+		vol, err := ns.rebuildVolumeFromStaging(state.VolumeID, stagingPath, state.MountEndpoint)
 		if err != nil {
 			return err
 		}

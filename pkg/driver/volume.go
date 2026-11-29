@@ -27,6 +27,10 @@ type Volume struct {
 	localSocket string
 	driver      *SeaweedFsDriver
 
+	// mountEndpoint is the mount service that started the staging mount.
+	// It is empty for a mount adopted without a record of who started it.
+	mountEndpoint string
+
 	// Fields for health monitor recovery
 	publishPaths sync.Map          // targetPath (string) -> bool (readOnly)
 	volContext   map[string]string // volume context stored for re-staging
@@ -46,10 +50,11 @@ type Volume struct {
 
 func NewVolume(volumeID string, mounter Mounter, driver *SeaweedFsDriver) *Volume {
 	return &Volume{
-		VolumeId:    volumeID,
-		mounter:     mounter,
-		localSocket: mountmanager.LocalSocketPath(driver.volumeSocketDir, volumeID),
-		driver:      driver,
+		VolumeId:      volumeID,
+		mounter:       mounter,
+		localSocket:   mountmanager.LocalSocketPath(driver.volumeSocketDir, volumeID),
+		driver:        driver,
+		mountEndpoint: driver.mountEndpoint,
 	}
 }
 
