@@ -261,7 +261,9 @@ func (ns *NodeServer) retryPublishPaths(volumeID string) {
 				glog.Errorf("health monitor: failed to stop the dead mount at publish path %s: %v", path, err)
 				return true
 			}
-			vol.podMounts.Delete(path)
+			if stagingHealthy {
+				vol.podMounts.Delete(path)
+			}
 			republished = true
 		} else if !ns.tearDownStalePublishBind(path, volumeID) {
 			// Volume.Publish short-circuits on any pre-existing mount; if we

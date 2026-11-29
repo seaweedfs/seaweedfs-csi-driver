@@ -445,9 +445,11 @@ func TestMonitorRepublishesDeadPodMount(t *testing.T) {
 		statfs        error
 		stagingMoved  bool
 		stagingDown   bool
+		repairFails   bool
 		wantPodMounts int
 		wantBinds     int
 	}{
+		"repair fails while staging hangs":   {statfs: syscall.ENOTCONN, stagingDown: true, repairFails: true, wantPodMounts: 1},
 		"staging hangs":                      {statfs: syscall.ENOTCONN, stagingDown: true, stagingMoved: true, wantPodMounts: 2},
 		"staging still with another service": {statfs: syscall.ENOTCONN, wantPodMounts: 2},
 		"staging with the current service":   {statfs: syscall.ENOTCONN, stagingMoved: true, wantPodMounts: 1, wantBinds: 1},
@@ -474,6 +476,9 @@ func TestMonitorRepublishesDeadPodMount(t *testing.T) {
 			t.Cleanup(func() { isLikelyNotMountPointFn, statfsFn = origMountPoint, origStatfs })
 			ns.isHealthyFn = func(path string) bool { return path != target && (path != stage || !tc.stagingDown) }
 			stagingMoved = tc.stagingMoved
+			if tc.repairFails {
+				mounter.mountErr = errors.New("the mount service is busy")
+			}
 			ns.retryPublishPaths(stagedVolumeID)
 
 			if len(mounter.podMounts) != tc.wantPodMounts || len(*binds) != tc.wantBinds {
