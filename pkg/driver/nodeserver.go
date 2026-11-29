@@ -512,6 +512,9 @@ func (ns *NodeServer) mountForPod(vol *Volume, targetPath string, readOnly bool)
 	if err != nil {
 		return err
 	}
+	if isMnt && !hasCapacity {
+		return fmt.Errorf("volume %s at %s: no capacity to set the quota that failed before", vol.VolumeId, targetPath)
+	}
 	if !isMnt {
 		unmounter, err := mounter.MountForPod(targetPath)
 		if err != nil {

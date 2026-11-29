@@ -27,6 +27,8 @@ type fakeMounter struct {
 	// single pods and of those stopped again.
 	podMounts   []string
 	podUnmounts []string
+	// podUnmountErr fails the stop of a pod's mount.
+	podUnmountErr error
 }
 
 func (f *fakeMounter) Mount(target string) (Unmounter, error) {
@@ -64,6 +66,9 @@ func (f *fakeUnmounter) Unmount() error {
 		return nil
 	}
 	f.parent.podUnmounts = append(f.parent.podUnmounts, f.podTarget)
+	if f.parent.podUnmountErr != nil {
+		return f.parent.podUnmountErr
+	}
 	if mounts, ok := mountutil.(*mount.FakeMounter); ok {
 		return mounts.Unmount(f.podTarget)
 	}
