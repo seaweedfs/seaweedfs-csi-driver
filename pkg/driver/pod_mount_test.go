@@ -814,3 +814,32 @@ func TestRestageSavesStateOnBindFailure(t *testing.T) {
 		t.Errorf("recorded the staging mount for %q, want %q", state.MountEndpoint, currentEndpoint)
 	}
 }
+
+// A pod's own mount does not depend on the staging mount, so a repeated
+// publish of it succeeds while the volume waits for recovery to stage it.
+func TestRepublishWhileStagingLost(t *testing.T) {
+	ctx := context.Background()
+	oldEndpoint, _ := startFakeMountService(t)
+	stage, stateDir, _ := stagedThrough(t, oldEndpoint)
+	mounter := &fakeMounter{}
+	ns := restartNodeServer(t, stateDir, currentEndpoint, stage, mounter)
+	ns.mountedFn = func(string, string) (bool, error) { return false, nil }
+	ns.fuseMountsFn = func() (map[string]string, error) { return nil, errors.New("no mount table") }
+
+	target := filepath.Join(t.TempDir(), "target")
+	if _, err := ns.NodePublishVolume(ctx, publishRequest(stage, target)); err != nil {
+		t.Fatalf("publish: %v", err)
+	}
+	tracked, _ := ns.volumes.Load(stagedVolumeID)
+	tracked.(*Volume).stagingLost = true
+	if _, err := ns.NodePublishVolume(ctx, publishRequest(stage, target)); err != nil {
+		t.Fatalf("repeated publish of the pod's mount while staging is lost: %v", err)
+	}
+	if !slices.Equal(mounter.podMounts, []string{target}) {
+		t.Errorf("mounted for the pod at %v, want one mount at %s", mounter.podMounts, target)
+	}
+	other := filepath.Join(t.TempDir(), "other")
+	if _, err := ns.NodePublishVolume(ctx, publishRequest(stage, other)); status.Code(err) != codes.Unavailable {
+		t.Errorf("publish of a new target while staging is lost = %v, want Unavailable", err)
+	}
+}
