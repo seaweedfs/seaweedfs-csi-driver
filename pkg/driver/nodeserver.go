@@ -482,6 +482,9 @@ func (ns *NodeServer) restageVolume(vol *Volume) error {
 		return fmt.Errorf("staging volume %s through the current mount service: %w", vol.VolumeId, err)
 	}
 	vol.takeStagingMount(fresh)
+	if err := ns.saveMountState(vol); err != nil {
+		glog.Warningf("mount state: could not record the new staging mount of volume %s: %v", vol.VolumeId, err)
+	}
 	return nil
 }
 
