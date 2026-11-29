@@ -162,7 +162,13 @@ func (ns *NodeServer) restoreMountState(listMounts func() (map[string]string, er
 				published[target] = readOnly
 			}
 		}
-		if mounts[stagingPath] == "" && len(published) == 0 {
+		quotaFailed := make(map[string]bool)
+		for _, target := range state.QuotaFailed {
+			if target = filepath.Clean(target); mounts[target] != "" {
+				quotaFailed[target] = true
+			}
+		}
+		if mounts[stagingPath] == "" && len(published) == 0 && len(quotaFailed) == 0 {
 			// A journal may outlive a node reboot or an unstage. Never
 			// recreate a staging mount from a record alone.
 			continue
@@ -179,8 +185,7 @@ func (ns *NodeServer) restoreMountState(listMounts func() (map[string]string, er
 		}
 		for target, mountEndpoint := range state.PodMounts {
 			target = filepath.Clean(target)
-			quotaFailed := slices.Contains(state.QuotaFailed, target) && mounts[target] != ""
-			if _, ok := published[target]; !ok && !quotaFailed {
+			if _, ok := published[target]; !ok && !quotaFailed[target] {
 				continue
 			}
 			unmounter, err := ns.existingMountUnmounter(state.VolumeID, target, mountEndpoint)
@@ -191,7 +196,7 @@ func (ns *NodeServer) restoreMountState(listMounts func() (map[string]string, er
 				unmounter:     unmounter,
 				mountEndpoint: mountEndpoint,
 				localSocket:   GetLocalSocket(ns.Driver.volumeSocketDir, podMountName(state.VolumeID, target)),
-				quotaFailed:   quotaFailed,
+				quotaFailed:   quotaFailed[target],
 			})
 		}
 		ns.volumes.Store(state.VolumeID, vol)
