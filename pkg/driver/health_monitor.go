@@ -1,6 +1,7 @@
 package driver
 
 import (
+	"os"
 	"runtime/debug"
 	"time"
 
@@ -245,6 +246,9 @@ func (ns *NodeServer) retryPublishPaths(volumeID string) {
 			// proof that its daemon is gone.
 			if notMnt, err := isLikelyNotMountPointFn(path); err == nil && !notMnt && !isDeadMount(path) {
 				glog.Errorf("health monitor: refusing to stop the mount of volume %s at %s — its daemon still answers", volumeID, path)
+				return true
+			} else if err != nil && !os.IsNotExist(err) && !mount.IsCorruptedMnt(err) {
+				glog.Errorf("health monitor: refusing to stop the mount of volume %s at %s — the probe proves no dead daemon: %v", volumeID, path, err)
 				return true
 			}
 			if err := ns.unmountForPod(volumeID, path, pm.(*podMount)); err != nil {
