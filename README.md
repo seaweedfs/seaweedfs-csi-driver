@@ -172,9 +172,12 @@ DaemonSet, so for now the second one has to be created outside of it.
 
 From step 2 on, the new service makes the new mounts. A pod that starts while
 other pods still use a staging mount of the old service gets a weed mount of
-its own, with its own cache. Once no pod uses that staging mount, the node
-plugin stops it through the old service and stages the volume again through
-the new one, and later pods share that mount as usual.
+its own, with its own cache. When a pod of the volume is published or
+unpublished and no pod uses that staging mount any more, the node plugin
+stops it through the old service and stages the volume again through the
+new one, and later pods share that mount as usual. If the node plugin cannot
+list the mounts on the node or the old service does not answer, it keeps the
+old staging mount and tries again at the next publish or unpublish.
 
 The node plugin replaces a staging mount this way only if the mount state
 names the mount service that made it. A staging mount from before that was
