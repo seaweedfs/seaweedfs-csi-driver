@@ -436,6 +436,7 @@ func TestRecoveryLeavesPodMountsAlone(t *testing.T) {
 // current mount service. A mount whose daemon still answers is left alone.
 func TestMonitorRepublishesDeadPodMount(t *testing.T) {
 	for name, tc := range map[string]struct {
+		probe         error
 		statfs        error
 		stagingMoved  bool
 		wantPodMounts int
@@ -444,6 +445,8 @@ func TestMonitorRepublishesDeadPodMount(t *testing.T) {
 		"staging still with another service": {statfs: syscall.ENOTCONN, wantPodMounts: 2},
 		"staging with the current service":   {statfs: syscall.ENOTCONN, stagingMoved: true, wantPodMounts: 1, wantBinds: 1},
 		"daemon still answers":               {wantPodMounts: 1},
+		"probe finds a dead daemon":          {probe: syscall.ENOTCONN, statfs: syscall.ENOTCONN, wantPodMounts: 2},
+		"probe proves nothing":               {probe: syscall.EPERM, wantPodMounts: 1},
 	} {
 		t.Run(name, func(t *testing.T) {
 			ctx := context.Background()
@@ -459,7 +462,7 @@ func TestMonitorRepublishesDeadPodMount(t *testing.T) {
 			binds := recordBinds(t, ns)
 
 			origMountPoint, origStatfs := isLikelyNotMountPointFn, statfsFn
-			isLikelyNotMountPointFn = func(string) (bool, error) { return false, nil }
+			isLikelyNotMountPointFn = func(string) (bool, error) { return false, tc.probe }
 			statfsFn = func(string) error { return tc.statfs }
 			t.Cleanup(func() { isLikelyNotMountPointFn, statfsFn = origMountPoint, origStatfs })
 			ns.isHealthyFn = func(path string) bool { return path != target }
