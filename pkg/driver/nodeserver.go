@@ -500,7 +500,8 @@ func (ns *NodeServer) mountForPod(vol *Volume, targetPath string, readOnly bool)
 		return err
 	}
 	var pm *podMount
-	if tracked, ok := vol.podMounts.Load(targetPath); ok {
+	tracked, wasTracked := vol.podMounts.Load(targetPath)
+	if wasTracked {
 		pm = tracked.(*podMount)
 	}
 	if isMnt && (pm == nil || !pm.quotaFailed) {
@@ -529,12 +530,15 @@ func (ns *NodeServer) mountForPod(vol *Volume, targetPath string, readOnly bool)
 	if hasCapacity {
 		if err := setQuota(pm.localSocket, capacity); err != nil {
 			glog.Warningf("failed to apply quota for volume %s at %s: %v", vol.VolumeId, targetPath, err)
-			if unmountErr := ns.unmountForPod(vol.VolumeId, targetPath, pm); unmountErr != nil {
+			unmountErr := ns.unmountForPod(vol.VolumeId, targetPath, pm)
+			if unmountErr != nil {
 				glog.Errorf("failed to unmount volume %s from %s after quota failure: %v", vol.VolumeId, targetPath, unmountErr)
-				pm.quotaFailed = true
+			}
+			// A path that was a pod's mount stays one, so that a repair
+			// while staging is unhealthy is retried.
+			pm.quotaFailed = unmountErr != nil
+			if pm.quotaFailed || wasTracked {
 				vol.podMounts.Store(targetPath, pm)
-			} else {
-				vol.podMounts.Delete(targetPath)
 			}
 			return err
 		}

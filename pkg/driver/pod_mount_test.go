@@ -901,3 +901,36 @@ func TestPodMountQuotaRetryNeedsCapacity(t *testing.T) {
 		t.Errorf("mounted for the pod at %v, want one mount at %s", mounter.podMounts, target)
 	}
 }
+
+// A pod's mount that is mounted again but gets no quota stays tracked once
+// it is stopped, so that a repair while staging is unhealthy is retried. A
+// first mount for a pod that gets no quota is not tracked.
+func TestPodMountQuotaFailureKeepsTrackedPath(t *testing.T) {
+	oldEndpoint, _ := startFakeMountService(t)
+	stage, stateDir, _ := stagedThrough(t, oldEndpoint)
+	mounter := &fakeMounter{}
+	ns := restartNodeServer(t, stateDir, currentEndpoint, stage, mounter)
+	ns.capacityFn = func(string) (int64, error) { return 1 << 30, nil }
+	tracked, _ := ns.volumes.Load(stagedVolumeID)
+	vol := tracked.(*Volume)
+
+	repaired := filepath.Join(t.TempDir(), "repaired")
+	vol.podMounts.Store(repaired, &podMount{unmounter: &fakeUnmounter{parent: mounter, podTarget: repaired}})
+	if err := ns.mountForPod(vol, repaired, false); err == nil {
+		t.Fatal("mount for the pod succeeded although the quota could not be set")
+	}
+	if pm, ok := vol.podMounts.Load(repaired); !ok || pm.(*podMount).quotaFailed {
+		t.Errorf("the stopped mount at %s is tracked=%v, want tracked for the next repair", repaired, ok)
+	}
+
+	fresh := filepath.Join(t.TempDir(), "fresh")
+	if err := ns.mountForPod(vol, fresh, false); err == nil {
+		t.Fatal("mount for the pod succeeded although the quota could not be set")
+	}
+	if _, ok := vol.podMounts.Load(fresh); ok {
+		t.Errorf("the stopped first mount at %s is still tracked", fresh)
+	}
+	if !slices.Equal(mounter.podUnmounts, []string{repaired, fresh}) {
+		t.Errorf("stopped the mounts at %v, want %s and %s", mounter.podUnmounts, repaired, fresh)
+	}
+}
