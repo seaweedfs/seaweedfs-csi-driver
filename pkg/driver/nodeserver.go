@@ -543,6 +543,11 @@ func (ns *NodeServer) mountForPod(vol *Volume, targetPath string, readOnly bool)
 			if pm.quotaFailed || wasTracked {
 				vol.podMounts.Store(targetPath, pm)
 			}
+			if pm.quotaFailed {
+				if saveErr := ns.saveMountState(vol); saveErr != nil {
+					glog.Warningf("mount state: could not record the mount of volume %s at %s that has no quota: %v", vol.VolumeId, targetPath, saveErr)
+				}
+			}
 			return err
 		}
 	}

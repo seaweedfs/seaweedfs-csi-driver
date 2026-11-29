@@ -969,3 +969,39 @@ func TestRepublishWithOtherReadonlyFlag(t *testing.T) {
 		t.Errorf("mounted for the pod at %v, want one mount at %s", mounter.podMounts, podTarget)
 	}
 }
+
+// A pod's mount that got no quota and could not be stopped is recorded, so
+// that a node plugin restarted before the publish is repeated sets the
+// quota again instead of taking the mount for a bind.
+func TestMountStateRestoresPodMountWithoutQuota(t *testing.T) {
+	ctx := context.Background()
+	oldEndpoint, _ := startFakeMountService(t)
+	stage, stateDir, _ := stagedThrough(t, oldEndpoint)
+	mounter := &fakeMounter{podUnmountErr: errors.New("busy")}
+	ns := restartNodeServer(t, stateDir, currentEndpoint, stage, mounter)
+	ns.mountedFn = func(string, string) (bool, error) { return false, nil }
+	ns.fuseMountsFn = func() (map[string]string, error) { return nil, errors.New("no mount table") }
+	ns.capacityFn = func(string) (int64, error) { return 1 << 30, nil }
+
+	target := filepath.Join(t.TempDir(), "target")
+	if _, err := ns.NodePublishVolume(ctx, publishRequest(stage, target)); err == nil {
+		t.Fatal("publish succeeded although the quota could not be set")
+	}
+	if state := readMountState(t, stateDir); !slices.Equal(state.QuotaFailed, []string{target}) {
+		t.Fatalf("recorded pod mounts without quota %v, want %s", state.QuotaFailed, target)
+	}
+
+	restarted := restartNodeServer(t, stateDir, currentEndpoint, stage, &fakeMounter{}, target)
+	restarted.capacityFn = ns.capacityFn
+	binds := recordBinds(t, restarted)
+	tracked, _ := restarted.volumes.Load(stagedVolumeID)
+	if pm, ok := tracked.(*Volume).podMounts.Load(target); !ok || !pm.(*podMount).quotaFailed {
+		t.Fatalf("the restored pod mount at %s is tracked=%v, want tracked as missing its quota", target, ok)
+	}
+	if _, err := restarted.NodePublishVolume(ctx, publishRequest(stage, target)); err == nil {
+		t.Error("repeated publish after a restart succeeded without setting the quota")
+	}
+	if len(*binds) != 0 {
+		t.Errorf("bound %v over the pod's mount", *binds)
+	}
+}
