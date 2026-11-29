@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs-csi-driver/pkg/mountmanager"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -141,6 +142,9 @@ func (vol *Volume) Quota(sizeByte int64) error {
 	return err
 }
 
+// quotaTimeout bounds a Configure call, which runs under the volume lock.
+const quotaTimeout = 30 * time.Second
+
 // setQuota tells the weed mount that listens on localSocket the capacity
 // of its collection.
 func setQuota(localSocket string, sizeByte int64) error {
@@ -158,8 +162,10 @@ func setQuota(localSocket string, sizeByte int64) error {
 		sizeByte = 0
 	}
 
+	ctx, cancel := context.WithTimeout(context.Background(), quotaTimeout)
+	defer cancel()
 	client := mount_pb.NewSeaweedMountClient(clientConn)
-	_, err = client.Configure(context.Background(), &mount_pb.ConfigureRequest{
+	_, err = client.Configure(ctx, &mount_pb.ConfigureRequest{
 		CollectionCapacity: sizeByte,
 	})
 	return err
