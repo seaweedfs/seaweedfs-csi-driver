@@ -72,6 +72,16 @@ func (c *Client) Mounted(req *MountedRequest) (*MountedResponse, error) {
 	return &resp, nil
 }
 
+// Ping reports whether a mount service answers at the endpoint.
+func (c *Client) Ping() error {
+	resp, err := c.httpClient.Get(c.baseURL + "/healthz")
+	if err != nil {
+		return fmt.Errorf("call mount service: %w", err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	return resp.Body.Close()
+}
+
 func (c *Client) doPost(path string, payload any, out any) error {
 	body := &bytes.Buffer{}
 	if err := json.NewEncoder(body).Encode(payload); err != nil {

@@ -20,6 +20,8 @@ import (
 	"github.com/seaweedfs/seaweedfs-csi-driver/pkg/mountmanager"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mount_pb"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"k8s.io/mount-utils"
 )
 
@@ -540,5 +542,253 @@ func TestQuotaReachesPodMounts(t *testing.T) {
 		default:
 			t.Errorf("a mount that cannot be reached kept the capacity from the mount at %s", name)
 		}
+	}
+}
+
+// expectUnmount checks that the mount service received exactly one unmount
+// request, for the staged volume at target, or none if target is empty.
+func expectUnmount(t *testing.T, unmounts <-chan mountmanager.UnmountRequest, target string) {
+	t.Helper()
+	select {
+	case got := <-unmounts:
+		if target == "" || got.VolumeID != stagedVolumeID || got.TargetPath != target {
+			t.Errorf("the mount service was asked to unmount %+v, want target %q", got, target)
+		}
+	default:
+		if target != "" {
+			t.Errorf("the mount service was not asked to unmount %s", target)
+		}
+	}
+	select {
+	case got := <-unmounts:
+		t.Errorf("the mount service was also asked to unmount %+v", got)
+	default:
+	}
+}
+
+// A staging mount of another mount service that no pod uses is not kept for
+// the next pod: the volume is staged through the current service, and the
+// pod is bound to that mount like every pod after it.
+func TestPublishRestagesUnusedStagingOfAnotherService(t *testing.T) {
+	ctx := context.Background()
+	oldEndpoint, oldUnmounts := startFakeMountService(t)
+	stage, stateDir, _ := stagedThrough(t, oldEndpoint)
+	mounter := &fakeMounter{}
+	ns := restartNodeServer(t, stateDir, currentEndpoint, stage, mounter)
+	asked := 0
+	ns.mountedFn = func(string, string) (bool, error) {
+		asked++
+		return false, nil
+	}
+	ns.fuseMountsFn = func() (map[string]string, error) {
+		return map[string]string{stage: "0:12", "/mount/of/another/volume": "0:13"}, nil
+	}
+	binds := recordBinds(t, ns)
+
+	first := filepath.Join(t.TempDir(), "first")
+	second := filepath.Join(t.TempDir(), "second")
+	for _, target := range []string{first, second} {
+		if _, err := ns.NodePublishVolume(ctx, publishRequest(stage, target)); err != nil {
+			t.Fatalf("publish %s: %v", target, err)
+		}
+	}
+	expectUnmount(t, oldUnmounts, stage)
+	if mounter.mountCalls != 1 || len(mounter.podMounts) != 0 || !slices.Equal(*binds, []string{first, second}) {
+		t.Fatalf("staged %d times, mounted for pods at %v and bound %v, want one staging mount bound at both targets",
+			mounter.mountCalls, mounter.podMounts, *binds)
+	}
+	if asked != 1 {
+		t.Errorf("asked the mount service %d times, want once: the new staging mount is its own", asked)
+	}
+	if tracked, _ := ns.volumes.Load(stagedVolumeID); tracked.(*Volume).adopted {
+		t.Error("the staging mount that this node plugin made is tracked as an adopted one")
+	}
+	if state := readMountState(t, stateDir); state.MountEndpoint != currentEndpoint || len(state.PodMounts) != 0 {
+		t.Errorf("recorded the staging mount for %q with pod mounts %v, want %s and none", state.MountEndpoint, state.PodMounts, currentEndpoint)
+	}
+
+	// The staging mount now ends through the current mount service.
+	for _, target := range []string{first, second} {
+		if _, err := ns.NodeUnpublishVolume(ctx, unpublishRequest(target)); err != nil {
+			t.Fatalf("unpublish %s: %v", target, err)
+		}
+	}
+	if _, err := ns.NodeUnstageVolume(ctx, &csi.NodeUnstageVolumeRequest{VolumeId: stagedVolumeID, StagingTargetPath: stage}); err != nil {
+		t.Fatalf("unstage: %v", err)
+	}
+	expectUnmount(t, oldUnmounts, "")
+	if mounter.unmountCalls != 1 {
+		t.Errorf("the current mount service unmounted the staging mount %d times, want 1", mounter.unmountCalls)
+	}
+}
+
+// The staging mount of another mount service is stopped only when nothing
+// can be using it and its mount service is known, so that it can be waited
+// for. Any doubt keeps the mount, and the pod gets a mount of its own.
+func TestPublishKeepsStagingOfAnotherServiceThatMayBeInUse(t *testing.T) {
+	for name, listMounts := range map[string]func(stage, bound string) (map[string]string, error){
+		"a mount service that is not known": func(stage, _ string) (map[string]string, error) {
+			return map[string]string{stage: "0:12"}, nil
+		},
+		"a mount service that does not answer": func(stage, _ string) (map[string]string, error) {
+			return map[string]string{stage: "0:12"}, nil
+		},
+		"a bind that is not tracked": func(stage, _ string) (map[string]string, error) {
+			return map[string]string{stage: "0:12", "/pods/unknown/mount": "0:12"}, nil
+		},
+		"a tracked bind that is not listed": func(stage, _ string) (map[string]string, error) {
+			return map[string]string{stage: "0:12"}, nil
+		},
+		"mounts that cannot be listed": func(string, string) (map[string]string, error) {
+			return nil, errors.New("no mountinfo")
+		},
+		"a staging mount that is not listed": func(string, string) (map[string]string, error) {
+			return map[string]string{}, nil
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			oldEndpoint, oldUnmounts := startFakeMountService(t)
+			stagedBy := oldEndpoint
+			switch name {
+			case "a mount service that is not known":
+				stagedBy = ""
+			case "a mount service that does not answer":
+				stagedBy = "unix://" + filepath.Join(t.TempDir(), "gone.sock")
+			}
+			stage, stateDir, _ := stagedThrough(t, stagedBy)
+			bound := filepath.Join(t.TempDir(), "bound")
+			var tracked []string
+			if name == "a tracked bind that is not listed" {
+				original := restartNodeServer(t, stateDir, oldEndpoint, stage, &fakeMounter{})
+				if _, err := original.NodePublishVolume(ctx, publishRequest(stage, bound)); err != nil {
+					t.Fatalf("publish before the switch: %v", err)
+				}
+				tracked = []string{bound}
+			}
+			mounter := &fakeMounter{}
+			ns := restartNodeServer(t, stateDir, currentEndpoint, stage, mounter, tracked...)
+			ns.mountedFn = func(string, string) (bool, error) { return false, nil }
+			ns.fuseMountsFn = func() (map[string]string, error) { return listMounts(stage, bound) }
+
+			target := filepath.Join(t.TempDir(), "target")
+			if _, err := ns.NodePublishVolume(ctx, publishRequest(stage, target)); err != nil {
+				t.Fatalf("publish: %v", err)
+			}
+			expectUnmount(t, oldUnmounts, "")
+			if mounter.mountCalls != 0 || !slices.Equal(mounter.podMounts, []string{target}) {
+				t.Fatalf("staged %d times and mounted for pods at %v, want only a pod mount at %s", mounter.mountCalls, mounter.podMounts, target)
+			}
+		})
+	}
+}
+
+// When the last pod leaves the staging mount of another mount service while
+// pods with mounts of their own remain, kubelet does not unstage the volume.
+// It is staged through the current service then, for the pods to come.
+func TestUnpublishRestagesStagingThatLostItsLastPod(t *testing.T) {
+	for name, tc := range map[string]struct {
+		podMounts   []string
+		unpublish   string
+		wantRestage bool
+	}{
+		"the last bound pod leaves, pod mounts remain":       {podMounts: []string{"own", "other"}, unpublish: "bound", wantRestage: true},
+		"a pod mount leaves, a bound pod and another remain": {podMounts: []string{"own", "other"}, unpublish: "own"},
+		"the last pod of the volume leaves":                  {unpublish: "bound"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			oldEndpoint, oldUnmounts := startFakeMountService(t)
+			stage, stateDir, _ := stagedThrough(t, oldEndpoint)
+			dir := t.TempDir()
+			bound := filepath.Join(dir, "bound")
+			original := restartNodeServer(t, stateDir, oldEndpoint, stage, &fakeMounter{})
+			if _, err := original.NodePublishVolume(ctx, publishRequest(stage, bound)); err != nil {
+				t.Fatalf("publish before the switch: %v", err)
+			}
+
+			mounter := &fakeMounter{}
+			ns := restartNodeServer(t, stateDir, currentEndpoint, stage, mounter, bound)
+			ns.mountedFn = func(string, string) (bool, error) { return false, nil }
+			fuseMounts := map[string]string{stage: "0:12", bound: "0:12"}
+			ns.fuseMountsFn = func() (map[string]string, error) { return fuseMounts, nil }
+			for i, name := range tc.podMounts {
+				if _, err := ns.NodePublishVolume(ctx, publishRequest(stage, filepath.Join(dir, name))); err != nil {
+					t.Fatalf("publish after the switch: %v", err)
+				}
+				fuseMounts[filepath.Join(dir, name)] = fmt.Sprintf("0:%d", 13+i)
+			}
+			unpublish := func(name string) {
+				t.Helper()
+				delete(fuseMounts, filepath.Join(dir, name))
+				if _, err := ns.NodeUnpublishVolume(ctx, unpublishRequest(filepath.Join(dir, name))); err != nil {
+					t.Fatalf("unpublish %s: %v", name, err)
+				}
+			}
+
+			unpublish(tc.unpublish)
+			wantEndpoint, wantUnmount, wantStaged := oldEndpoint, "", 0
+			if tc.wantRestage {
+				wantEndpoint, wantUnmount, wantStaged = currentEndpoint, stage, 1
+			}
+			expectUnmount(t, oldUnmounts, wantUnmount)
+			if mounter.mountCalls != wantStaged {
+				t.Errorf("staged through the current mount service %d times, want %d", mounter.mountCalls, wantStaged)
+			}
+			state := readMountState(t, stateDir)
+			if state.MountEndpoint != wantEndpoint {
+				t.Errorf("the staging mount is recorded for %q, want %q", state.MountEndpoint, wantEndpoint)
+			}
+			if !tc.wantRestage {
+				return
+			}
+			if len(mounter.podUnmounts) != 0 || len(state.PodMounts) != len(tc.podMounts) {
+				t.Errorf("the remaining pod mounts were stopped (%v) or lost from the record (%v)", mounter.podUnmounts, state.PodMounts)
+			}
+			// The staging mount is the current mount service's now and stays
+			// when the next pod leaves.
+			unpublish(tc.podMounts[0])
+			if mounter.mountCalls != 1 || mounter.unmountCalls != 0 {
+				t.Errorf("staged %d times and unstaged %d times, want the staging mount of the current mount service kept",
+					mounter.mountCalls, mounter.unmountCalls)
+			}
+		})
+	}
+}
+
+// If the volume cannot be staged again after the old mount was stopped, no
+// pod is bound to the empty staging path. Recovery stages the volume.
+func TestRestageFailureLeavesStagingToRecovery(t *testing.T) {
+	ctx := context.Background()
+	oldEndpoint, oldUnmounts := startFakeMountService(t)
+	stage, stateDir, _ := stagedThrough(t, oldEndpoint)
+	mounter := &fakeMounter{mountErr: errors.New("the mount service is busy")}
+	ns := restartNodeServer(t, stateDir, currentEndpoint, stage, mounter)
+	ns.mountedFn = func(string, string) (bool, error) { return false, nil }
+	ns.fuseMountsFn = func() (map[string]string, error) { return map[string]string{stage: "0:12"}, nil }
+	binds := recordBinds(t, ns)
+
+	target := filepath.Join(t.TempDir(), "target")
+	if _, err := ns.NodePublishVolume(ctx, publishRequest(stage, target)); status.Code(err) != codes.Internal {
+		t.Fatalf("publish while the volume cannot be staged = %v, want Internal", err)
+	}
+	expectUnmount(t, oldUnmounts, stage)
+	mounter.mountErr = nil
+	if _, err := ns.NodePublishVolume(ctx, publishRequest(stage, target)); status.Code(err) != codes.Unavailable {
+		t.Fatalf("publish before recovery = %v, want Unavailable", err)
+	}
+	if len(*binds) != 0 || len(mounter.podMounts) != 0 {
+		t.Fatalf("published at %v and %v without a staging mount", *binds, mounter.podMounts)
+	}
+
+	ns.isHealthyFn = func(path string) bool { return path != stage }
+	ns.recoverVolume(stagedVolumeID)
+	binds = recordBinds(t, ns)
+	if _, err := ns.NodePublishVolume(ctx, publishRequest(stage, target)); err != nil {
+		t.Fatalf("publish after recovery: %v", err)
+	}
+	if mounter.mountCalls != 2 || !slices.Equal(*binds, []string{target}) || len(mounter.podMounts) != 0 {
+		t.Fatalf("staged %d times, bound %v and mounted for pods at %v, want the recovered staging mount bound at %s",
+			mounter.mountCalls, *binds, mounter.podMounts, target)
 	}
 }

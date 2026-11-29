@@ -187,6 +187,23 @@ func (vol *Volume) RemovePublishPath(path string) {
 	vol.publishPaths.Delete(path)
 }
 
+func (vol *Volume) hasPodMounts() bool {
+	found := false
+	vol.podMounts.Range(func(_, _ any) bool {
+		found = true
+		return false
+	})
+	return found
+}
+
+// takeStagingMount makes vol track the staging mount of fresh, a volume
+// object that was staged at the same path in place of the mount vol had.
+// The publish paths and pod mounts of vol stay as they are.
+func (vol *Volume) takeStagingMount(fresh *Volume) {
+	vol.unmounter, vol.adopted = fresh.unmounter, false
+	vol.mountEndpoint, vol.volContext = fresh.mountEndpoint, fresh.volContext
+}
+
 // takePodMounts makes vol track the pod mounts of the volume object it
 // replaces. They outlive a staging mount: none of them depends on it.
 func (vol *Volume) takePodMounts(replaced *Volume) {
