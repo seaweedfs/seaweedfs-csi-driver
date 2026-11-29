@@ -289,7 +289,7 @@ func (ns *NodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublis
 	// When pod uses a volume in read-only mode, k8s will automatically
 	// mount the volume as a read-only file system.
 	vol := volume.(*Volume)
-	if vol.stagingLost {
+	if _, own := vol.podMounts.Load(targetPath); vol.stagingLost && !own {
 		return nil, status.Errorf(codes.Unavailable, "volume %s is not staged at %s until recovery mounts it again", volumeID, stagingTargetPath)
 	}
 	if _, err := ns.publish(vol, stagingTargetPath, targetPath, req.GetReadonly()); err != nil {
