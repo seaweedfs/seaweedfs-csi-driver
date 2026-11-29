@@ -935,6 +935,41 @@ func TestPodMountQuotaFailureKeepsTrackedPath(t *testing.T) {
 	}
 }
 
+// The health monitor repairs a dead pod mount while staging hangs again on
+// the next sweep after the repaired mount got no quota and was stopped.
+func TestMonitorRetriesPodMountRepairWithoutQuota(t *testing.T) {
+	ctx := context.Background()
+	stage, stateDir, _ := stagedThrough(t, "unix:///tmp/old-mount-service.sock")
+	mounter := &fakeMounter{}
+	ns := restartNodeServer(t, stateDir, currentEndpoint, stage, mounter)
+	ns.mountedFn = func(string, string) (bool, error) { return false, nil }
+	target := filepath.Join(t.TempDir(), "target")
+	if _, err := ns.NodePublishVolume(ctx, publishRequest(stage, target)); err != nil {
+		t.Fatalf("publish: %v", err)
+	}
+
+	origMountPoint, origStatfs := isLikelyNotMountPointFn, statfsFn
+	isLikelyNotMountPointFn = func(string) (bool, error) { return false, nil }
+	statfsFn = func(string) error { return syscall.ENOTCONN }
+	t.Cleanup(func() { isLikelyNotMountPointFn, statfsFn = origMountPoint, origStatfs })
+	ns.isHealthyFn = func(path string) bool { return path != target && path != stage }
+	ns.capacityFn = func(string) (int64, error) { return 1 << 30, nil }
+	ns.retryPublishPaths(stagedVolumeID)
+	if len(mounter.podMounts) != 2 {
+		t.Fatalf("mounted for the pod at %v, want the publish and one repair", mounter.podMounts)
+	}
+
+	ns.capacityFn = nil
+	ns.retryPublishPaths(stagedVolumeID)
+	if len(mounter.podMounts) != 3 {
+		t.Fatalf("mounted for the pod at %v, want the repair tried again", mounter.podMounts)
+	}
+	tracked, _ := ns.volumes.Load(stagedVolumeID)
+	if pm, ok := tracked.(*Volume).podMounts.Load(target); !ok || pm.(*podMount).quotaFailed {
+		t.Errorf("the repaired pod mount at %s is tracked=%v, want tracked with its quota", target, ok)
+	}
+}
+
 // A repeated publish that asks for another readonly flag than the target
 // was published with is refused, for a pod's mount and for a bind alike.
 func TestRepublishWithOtherReadonlyFlag(t *testing.T) {
