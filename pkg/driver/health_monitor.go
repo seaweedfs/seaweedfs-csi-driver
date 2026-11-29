@@ -403,6 +403,11 @@ func (ns *NodeServer) recoverVolume(volumeID string) {
 
 	// Step 6: Replace the volume in the map
 	ns.volumes.Store(volumeID, newVol)
+	// The new mount belongs to the current mount service. Record that, so
+	// a restart does not look for it at the service of the old mount.
+	if err := ns.saveMountState(newVol); err != nil {
+		glog.Warningf("mount state: could not record the recovered mount of volume %s: %v", volumeID, err)
+	}
 
 	// Step 7: Replace stale FUSE mounts inside pod containers (rprivate
 	// propagation blocks host-side changes from reaching them).

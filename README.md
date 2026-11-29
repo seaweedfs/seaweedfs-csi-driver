@@ -137,6 +137,14 @@ restarts, the health monitor can remount these volumes so existing consumers
 can open files again. Files that were already open on the dead FUSE connection
 must be reopened by the application.
 
+A record also names the mount service endpoint that mounted the volume. When
+the node plugin is restarted with a different `--mountEndpoint`, it still stops
+such a mount through the mount service that started it, so the socket of that
+service has to stay reachable from the node plugin. Once that service no longer
+listens, the node plugin detaches what is left of its mounts on the host, as it
+does after a mount service restart. A volume that the health monitor mounts
+again moves to the current mount service.
+
 Unstage tries to remove the volume's record. If a mount is detached and the
 node plugin cannot update or remove the record, it logs a warning and completes
 teardown. Startup skips records with neither a staging mount nor a publish

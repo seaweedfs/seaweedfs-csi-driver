@@ -150,7 +150,7 @@ func (ns *NodeServer) NodeStageVolume(ctx context.Context, req *csi.NodeStageVol
 		// The staging path is healthy - rebuild the cache from the existing mount
 		// This preserves the existing FUSE mount and avoids disrupting any published volumes
 		glog.Infof("volume %s has existing healthy mount at %s, rebuilding cache", volumeID, stagingTargetPath)
-		volume, err := ns.rebuildVolumeFromStaging(volumeID, stagingTargetPath)
+		volume, err := ns.rebuildVolumeFromStaging(volumeID, stagingTargetPath, "")
 		if err != nil {
 			return nil, status.Error(codes.Internal, err.Error())
 		}
@@ -243,7 +243,7 @@ func (ns *NodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublis
 		if isStagingPathHealthy(stagingTargetPath) {
 			// The staging path is healthy - rebuild volume cache from existing mount
 			glog.Infof("volume %s has healthy staging at %s, rebuilding cache", volumeID, stagingTargetPath)
-			rebuiltVol, err := ns.rebuildVolumeFromStaging(volumeID, stagingTargetPath)
+			rebuiltVol, err := ns.rebuildVolumeFromStaging(volumeID, stagingTargetPath, "")
 			if err != nil {
 				return nil, status.Error(codes.Internal, err.Error())
 			}
@@ -298,19 +298,32 @@ func (ns *NodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublis
 
 // rebuildVolumeFromStaging tracks an existing mount after the node plugin
 // restarts. The mount service may still own the weed mount process.
-func (ns *NodeServer) rebuildVolumeFromStaging(volumeID string, stagingPath string) (*Volume, error) {
-	client, err := mountmanager.NewClient(ns.Driver.mountEndpoint)
+// mountEndpoint names the mount service that started the mount, which can
+// differ from the one the node plugin now mounts through. If it is empty,
+// the owner is not known and the current mount service is asked.
+func (ns *NodeServer) rebuildVolumeFromStaging(volumeID string, stagingPath string, mountEndpoint string) (*Volume, error) {
+	unmountEndpoint := ns.Driver.mountEndpoint
+	if mountEndpoint != "" {
+		unmountEndpoint = mountEndpoint
+	}
+	client, err := mountmanager.NewClient(unmountEndpoint)
 	if err != nil {
 		return nil, fmt.Errorf("creating mount service client: %w", err)
 	}
 	return &Volume{
-		VolumeId:    volumeID,
-		StagedPath:  stagingPath,
-		driver:      ns.Driver,
-		localSocket: mountmanager.LocalSocketPath(ns.Driver.volumeSocketDir, volumeID),
-		bindMountFn: ns.bindMountFn,
-		unmounter:   &mountServiceUnmounter{client: client, volumeID: volumeID, targetPath: stagingPath},
-		adopted:     true,
+		VolumeId:      volumeID,
+		StagedPath:    stagingPath,
+		driver:        ns.Driver,
+		mountEndpoint: mountEndpoint,
+		localSocket:   mountmanager.LocalSocketPath(ns.Driver.volumeSocketDir, volumeID),
+		bindMountFn:   ns.bindMountFn,
+		unmounter: &mountServiceUnmounter{
+			client:     client,
+			volumeID:   volumeID,
+			targetPath: stagingPath,
+			retired:    unmountEndpoint != ns.Driver.mountEndpoint,
+		},
+		adopted: true,
 	}, nil
 }
 

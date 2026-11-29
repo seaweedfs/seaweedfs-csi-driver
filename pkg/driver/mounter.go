@@ -1,10 +1,12 @@
 package driver
 
 import (
+	"errors"
 	"fmt"
 	"path"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/seaweedfs/seaweedfs-csi-driver/pkg/datalocality"
 	"github.com/seaweedfs/seaweedfs-csi-driver/pkg/mountmanager"
@@ -31,6 +33,9 @@ type mountServiceUnmounter struct {
 	client     *mountmanager.Client
 	volumeID   string
 	targetPath string
+	// retired is set for a mount of a mount service other than the one
+	// the node plugin now mounts through.
+	retired bool
 }
 
 func newMounter(volumeID string, readOnly bool, driver *SeaweedFsDriver, volContext map[string]string) (Mounter, error) {
@@ -93,7 +98,21 @@ func (m *mountServiceMounter) Mount(target string) (Unmounter, error) {
 
 func (u *mountServiceUnmounter) Unmount() error {
 	_, err := u.client.Unmount(&mountmanager.UnmountRequest{VolumeID: u.volumeID, TargetPath: u.targetPath})
+	if err != nil && u.retired && isNotListening(err) {
+		// A request to the current mount service is retried until the
+		// service is back. A retired one that no longer listens may never
+		// be, and it can stop nothing. The callers go on to check the mount
+		// on the host, as they do after a mount service restart.
+		glog.Warningf("the mount service that mounted volume %s at %s is gone: %v", u.volumeID, u.targetPath, err)
+		return nil
+	}
 	return err
+}
+
+// isNotListening reports whether a mount service request failed because
+// its socket is missing or nothing accepts connections on it.
+func isNotListening(err error) bool {
+	return errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ECONNREFUSED)
 }
 
 func (m *mountServiceMounter) buildMountArgs(targetPath, cacheDir, localSocket string, filers []string) ([]string, error) {

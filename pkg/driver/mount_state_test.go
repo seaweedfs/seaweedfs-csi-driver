@@ -291,6 +291,8 @@ func TestMountStateRestoresValidRecordsAlongsideInvalidRecords(t *testing.T) {
 		mountStateName("null-context"): fmt.Sprintf(
 			`{"volumeId":"null-context","stagingPath":%q,"volumeContext":null}`, stagingPath),
 		mountStateName("corrupt"): `{"volumeId":"corrupt",`,
+		mountStateName("bad-endpoint"): fmt.Sprintf(
+			`{"volumeId":"bad-endpoint","stagingPath":%q,"volumeContext":{},"mountEndpoint":"tcp://127.0.0.1:1"}`, stagingPath),
 	}
 	for name, contents := range records {
 		if err := os.WriteFile(filepath.Join(ns.Driver.MountStateDir, name), []byte(contents), 0600); err != nil {
@@ -486,23 +488,7 @@ func TestMountStateTeardownWithUnavailableJournal(t *testing.T) {
 // must release that volume through the mount service on unstage.
 func TestAdoptedMountUnstage(t *testing.T) {
 	ctx := context.Background()
-	socket := filepath.Join(t.TempDir(), "mount.sock")
-	listener, err := net.Listen("unix", socket)
-	if err != nil {
-		t.Fatal(err)
-	}
-	unmounted := make(chan mountmanager.UnmountRequest, 2)
-	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var req mountmanager.UnmountRequest
-		if r.Method != http.MethodPost || r.URL.Path != "/unmount" || json.NewDecoder(r.Body).Decode(&req) != nil {
-			http.Error(w, "expected an unmount request", http.StatusBadRequest)
-			return
-		}
-		unmounted <- req
-		fmt.Fprint(w, "{}")
-	})}
-	t.Cleanup(func() { server.Close() })
-	go server.Serve(listener)
+	endpoint, unmounted := startFakeMountService(t)
 
 	for _, entryPoint := range []string{"stage", "publish"} {
 		t.Run(entryPoint, func(t *testing.T) {
@@ -515,7 +501,7 @@ func TestAdoptedMountUnstage(t *testing.T) {
 			mounter := &fakeMounter{}
 			ns := newTestNodeServer(t, mounter)
 			ns.bindMountFn = defaultBindMount
-			ns.Driver.mountEndpoint = "unix://" + socket
+			ns.Driver.mountEndpoint = endpoint
 			ns.Driver.volumeSocketDir = t.TempDir()
 			capability := &csi.VolumeCapability{}
 			var err error
@@ -614,5 +600,264 @@ func TestMountStateUnstageDetachesMountAfterManagerRestart(t *testing.T) {
 	}
 	if remaining, err := localMounter.List(); err != nil || len(remaining) != 0 {
 		t.Fatalf("staging mount remained attached: %v, list error: %v", remaining, err)
+	}
+}
+
+// serveMountService serves handler as a mount service on a unix socket and
+// returns its endpoint.
+func serveMountService(t *testing.T, handler http.HandlerFunc) string {
+	t.Helper()
+	socket := filepath.Join(t.TempDir(), "mount.sock")
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &http.Server{Handler: handler}
+	t.Cleanup(func() { server.Close() })
+	go server.Serve(listener)
+	return "unix://" + socket
+}
+
+// startFakeMountService starts a mount service that acknowledges unmount
+// requests. It returns its endpoint and the requests it has received.
+func startFakeMountService(t *testing.T) (string, <-chan mountmanager.UnmountRequest) {
+	t.Helper()
+	unmounted := make(chan mountmanager.UnmountRequest, 2)
+	return serveMountService(t, func(w http.ResponseWriter, r *http.Request) {
+		var req mountmanager.UnmountRequest
+		if r.Method != http.MethodPost || r.URL.Path != "/unmount" || json.NewDecoder(r.Body).Decode(&req) != nil {
+			http.Error(w, "expected an unmount request", http.StatusBadRequest)
+			return
+		}
+		unmounted <- req
+		fmt.Fprint(w, "{}")
+	}), unmounted
+}
+
+const stagedVolumeID = "models"
+
+// stagedThrough stages the volume stagedVolumeID with a node plugin that
+// mounts through endpoint. It returns the staging path, the directory of
+// the plugin's records, and the host's mounts, which hold the staging mount.
+func stagedThrough(t *testing.T, endpoint string) (string, string, *mount.FakeMounter) {
+	t.Helper()
+	stage, stateDir := t.TempDir(), t.TempDir()
+	ns := newTestNodeServer(t, &fakeMounter{})
+	ns.Driver.MountStateDir = stateDir
+	ns.Driver.mountEndpoint = endpoint
+	if _, err := ns.NodeStageVolume(context.Background(), &csi.NodeStageVolumeRequest{
+		VolumeId: stagedVolumeID, StagingTargetPath: stage, VolumeCapability: &csi.VolumeCapability{},
+	}); err != nil {
+		t.Fatalf("stage volume: %v", err)
+	}
+	originalMountutil := mountutil
+	mounts := mount.NewFakeMounter([]mount.MountPoint{{Path: stage}})
+	mountutil = mounts
+	t.Cleanup(func() { mountutil = originalMountutil })
+	return stage, stateDir, mounts
+}
+
+// restartNodeServer returns a node plugin that mounts through endpoint and
+// has restored the records in stateDir while stage is a FUSE mount.
+func restartNodeServer(t *testing.T, stateDir, endpoint, stage string, mounter *fakeMounter) *NodeServer {
+	t.Helper()
+	ns := newTestNodeServer(t, mounter)
+	ns.Driver.MountStateDir = stateDir
+	ns.Driver.mountEndpoint = endpoint
+	ns.Driver.volumeSocketDir = t.TempDir()
+	if err := ns.restoreMountState(func() (map[string]string, error) {
+		return map[string]string{stage: "0:12"}, nil
+	}); err != nil {
+		t.Fatalf("restore after restart: %v", err)
+	}
+	return ns
+}
+
+// A node plugin restarted with another mount endpoint stops a mount through
+// the mount service that started it, also after rewriting the record. A
+// record that names no mount service goes to the current one, as before.
+func TestMountStateUnstagesThroughRecordedMountService(t *testing.T) {
+	for _, recorded := range []bool{true, false} {
+		t.Run(fmt.Sprintf("recorded=%v", recorded), func(t *testing.T) {
+			ctx := context.Background()
+			oldEndpoint, oldUnmounts := startFakeMountService(t)
+			newEndpoint, newUnmounts := startFakeMountService(t)
+			stagedBy := oldEndpoint
+			if !recorded {
+				stagedBy = ""
+			}
+			stage, stateDir, _ := stagedThrough(t, stagedBy)
+
+			restarted := restartNodeServer(t, stateDir, newEndpoint, stage, &fakeMounter{})
+			if _, err := restarted.NodePublishVolume(ctx, &csi.NodePublishVolumeRequest{
+				VolumeId: stagedVolumeID, StagingTargetPath: stage, VolumeCapability: &csi.VolumeCapability{},
+				TargetPath: filepath.Join(t.TempDir(), "target"),
+			}); err != nil {
+				t.Fatalf("publish after restart: %v", err)
+			}
+
+			restarted = restartNodeServer(t, stateDir, newEndpoint, stage, &fakeMounter{})
+			if _, err := restarted.NodeUnstageVolume(ctx, &csi.NodeUnstageVolumeRequest{
+				VolumeId: stagedVolumeID, StagingTargetPath: stage,
+			}); err != nil {
+				t.Fatalf("unstage volume: %v", err)
+			}
+
+			owner, other := oldUnmounts, newUnmounts
+			if !recorded {
+				owner, other = newUnmounts, oldUnmounts
+			}
+			select {
+			case got := <-owner:
+				if got.VolumeID != stagedVolumeID || got.TargetPath != stage {
+					t.Errorf("unmounted volume %q at %q, want %q at %q", got.VolumeID, got.TargetPath, stagedVolumeID, stage)
+				}
+			default:
+				t.Error("unstage did not reach the mount service of the mount")
+			}
+			select {
+			case got := <-other:
+				t.Errorf("unstage sent %+v to the other mount service", got)
+			default:
+			}
+		})
+	}
+}
+
+// Recovery stops a dead mount through its own mount service and mounts the
+// volume again through the current one, which the record then names.
+func TestMountStateRecoveryRecordsCurrentMountService(t *testing.T) {
+	oldEndpoint, oldUnmounts := startFakeMountService(t)
+	newEndpoint, newUnmounts := startFakeMountService(t)
+	stage, stateDir, _ := stagedThrough(t, oldEndpoint)
+
+	mounter := &fakeMounter{}
+	restarted := restartNodeServer(t, stateDir, newEndpoint, stage, mounter)
+	restarted.isHealthyFn = func(string) bool { return false }
+	restarted.recoverVolume(stagedVolumeID)
+	if mounter.mountCalls != 1 {
+		t.Fatalf("recovery mounted %d times through the current mount service, want 1", mounter.mountCalls)
+	}
+	select {
+	case got := <-oldUnmounts:
+		if got.VolumeID != stagedVolumeID || got.TargetPath != stage {
+			t.Errorf("recovery unmounted volume %q at %q, want %q at %q", got.VolumeID, got.TargetPath, stagedVolumeID, stage)
+		}
+	default:
+		t.Error("recovery did not stop the dead mount through its mount service")
+	}
+
+	restarted = restartNodeServer(t, stateDir, newEndpoint, stage, &fakeMounter{})
+	if _, err := restarted.NodeUnstageVolume(context.Background(), &csi.NodeUnstageVolumeRequest{
+		VolumeId: stagedVolumeID, StagingTargetPath: stage,
+	}); err != nil {
+		t.Fatalf("unstage recovered volume: %v", err)
+	}
+	select {
+	case got := <-oldUnmounts:
+		t.Errorf("unstage sent %+v to the mount service of the replaced mount", got)
+	default:
+	}
+	select {
+	case <-newUnmounts:
+	default:
+		t.Error("unstage did not reach the mount service that mounted the volume again")
+	}
+}
+
+// A mount service that the node plugin no longer mounts through can be gone
+// for good, so it must not hold up unstage or recovery: the mount is left to
+// the checks on the host. The current mount service is waited for instead.
+func TestMountStateRetiredMountServiceGone(t *testing.T) {
+	// A socket file that nothing listens on refuses connections.
+	closed := filepath.Join(t.TempDir(), "mount.sock")
+	listener, err := net.Listen("unix", closed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener.(*net.UnixListener).SetUnlinkOnClose(false)
+	listener.Close()
+	gone := map[string]string{
+		"socket removed":  "unix://" + filepath.Join(t.TempDir(), "mount.sock"),
+		"nothing listens": "unix://" + closed,
+	}
+	unstage := func(ns *NodeServer, stage string) error {
+		_, err := ns.NodeUnstageVolume(context.Background(), &csi.NodeUnstageVolumeRequest{
+			VolumeId: stagedVolumeID, StagingTargetPath: stage,
+		})
+		return err
+	}
+
+	for name, goneEndpoint := range gone {
+		t.Run(name, func(t *testing.T) {
+			currentEndpoint, currentUnmounts := startFakeMountService(t)
+
+			t.Run("unstage", func(t *testing.T) {
+				stage, stateDir, mounts := stagedThrough(t, goneEndpoint)
+				restarted := restartNodeServer(t, stateDir, currentEndpoint, stage, &fakeMounter{})
+				if err := unstage(restarted, stage); err != nil {
+					t.Fatalf("unstage with the retired mount service gone: %v", err)
+				}
+				if remaining, err := mounts.List(); err != nil || len(remaining) != 0 {
+					t.Fatalf("staging mount remained attached: %v, list error: %v", remaining, err)
+				}
+			})
+
+			t.Run("recovery", func(t *testing.T) {
+				stage, stateDir, _ := stagedThrough(t, goneEndpoint)
+				mounter := &fakeMounter{}
+				restarted := restartNodeServer(t, stateDir, currentEndpoint, stage, mounter)
+				restarted.isHealthyFn = func(string) bool { return false }
+				restarted.recoverVolume(stagedVolumeID)
+				if mounter.mountCalls != 1 {
+					t.Fatalf("recovery mounted %d times through the current mount service, want 1", mounter.mountCalls)
+				}
+			})
+
+			select {
+			case got := <-currentUnmounts:
+				t.Errorf("sent %+v to a mount service that does not own the mount", got)
+			default:
+			}
+
+			t.Run("current", func(t *testing.T) {
+				stage, stateDir, mounts := stagedThrough(t, goneEndpoint)
+				restarted := restartNodeServer(t, stateDir, goneEndpoint, stage, &fakeMounter{})
+				if err := unstage(restarted, stage); status.Code(err) != codes.Internal {
+					t.Fatalf("unstage with the current mount service down = %v, want Internal", err)
+				}
+				if remaining, err := mounts.List(); err != nil || len(remaining) != 1 {
+					t.Fatalf("failed unstage changed the staging mount: %v, list error: %v", remaining, err)
+				}
+			})
+		})
+	}
+}
+
+// A retired mount service that still answers decides about its mounts. If
+// it cannot stop one, unstage fails and recovery mounts no replacement.
+func TestMountStateRetiredMountServiceFailsToUnmount(t *testing.T) {
+	retiredEndpoint := serveMountService(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(mountmanager.ErrorResponse{Error: "timed out waiting for weed mount to stop"})
+	})
+	currentEndpoint, _ := startFakeMountService(t)
+	stage, stateDir, mounts := stagedThrough(t, retiredEndpoint)
+
+	mounter := &fakeMounter{}
+	restarted := restartNodeServer(t, stateDir, currentEndpoint, stage, mounter)
+	if _, err := restarted.NodeUnstageVolume(context.Background(), &csi.NodeUnstageVolumeRequest{
+		VolumeId: stagedVolumeID, StagingTargetPath: stage,
+	}); status.Code(err) != codes.Internal {
+		t.Fatalf("unstage of a mount its service could not stop = %v, want Internal", err)
+	}
+	if remaining, err := mounts.List(); err != nil || len(remaining) != 1 {
+		t.Fatalf("failed unstage changed the staging mount: %v, list error: %v", remaining, err)
+	}
+
+	restarted.isHealthyFn = func(string) bool { return false }
+	restarted.recoverVolume(stagedVolumeID)
+	if mounter.mountCalls != 0 {
+		t.Fatalf("recovery mounted a replacement %d time(s) while the old mount was not stopped", mounter.mountCalls)
 	}
 }
