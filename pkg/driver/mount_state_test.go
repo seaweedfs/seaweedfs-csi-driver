@@ -658,15 +658,20 @@ func stagedThrough(t *testing.T, endpoint string) (string, string, *mount.FakeMo
 }
 
 // restartNodeServer returns a node plugin that mounts through endpoint and
-// has restored the records in stateDir while stage is a FUSE mount.
-func restartNodeServer(t *testing.T, stateDir, endpoint, stage string, mounter *fakeMounter) *NodeServer {
+// has restored the records in stateDir while stage is a FUSE mount, bound at
+// the given publish paths.
+func restartNodeServer(t *testing.T, stateDir, endpoint, stage string, mounter *fakeMounter, binds ...string) *NodeServer {
 	t.Helper()
 	ns := newTestNodeServer(t, mounter)
 	ns.Driver.MountStateDir = stateDir
 	ns.Driver.mountEndpoint = endpoint
 	ns.Driver.volumeSocketDir = t.TempDir()
 	if err := ns.restoreMountState(func() (map[string]string, error) {
-		return map[string]string{stage: "0:12"}, nil
+		mounts := map[string]string{stage: "0:12"}
+		for _, path := range binds {
+			mounts[path] = "0:12"
+		}
+		return mounts, nil
 	}); err != nil {
 		t.Fatalf("restore after restart: %v", err)
 	}

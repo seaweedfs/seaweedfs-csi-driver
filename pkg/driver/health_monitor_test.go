@@ -84,6 +84,10 @@ func (m *stateMounter) Mount(target string) (Unmounter, error) {
 	return &stateUnmounter{state: m.state}, nil
 }
 
+func (m *stateMounter) MountForPod(target string) (Unmounter, error) {
+	return m.Mount(target)
+}
+
 type stateUnmounter struct{ state *fakeMountState }
 
 func (u *stateUnmounter) Unmount() error {

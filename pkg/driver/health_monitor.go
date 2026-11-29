@@ -212,7 +212,8 @@ func (ns *NodeServer) tearDownStalePublishBind(path, volumeID string) bool {
 // retryPublishPaths re-binds publish paths whose bind mount has gone
 // missing while the underlying staging FUSE mount is still alive. This
 // is the second-chance path for publish failures that happened during a
-// previous recoverVolume sweep.
+// previous recoverVolume sweep. A pod's own mount whose daemon has died
+// is published again as well.
 func (ns *NodeServer) retryPublishPaths(volumeID string) {
 	volumeMutex := ns.getVolumeMutex(volumeID)
 	volumeMutex.Lock()
@@ -231,6 +232,7 @@ func (ns *NodeServer) retryPublishPaths(volumeID string) {
 		return
 	}
 
+	republished := false
 	vol.publishPaths.Range(func(k, v interface{}) bool {
 		path := k.(string)
 		readOnly := v.(bool)
@@ -238,21 +240,42 @@ func (ns *NodeServer) retryPublishPaths(volumeID string) {
 			return true
 		}
 		glog.Warningf("health monitor: re-binding publish path %s for volume %s", path, volumeID)
-		// Volume.Publish short-circuits on any pre-existing mount; if we
-		// cannot tear the stale bind down, calling it would falsely
-		// claim success against the dead FUSE. Defer to the next sweep.
-		if !ns.tearDownStalePublishBind(path, volumeID) {
+		if pm, own := vol.podMounts.Load(path); own {
+			// Only this pod uses the mount, and a failed probe is no
+			// proof that its daemon is gone.
+			if notMnt, err := isLikelyNotMountPointFn(path); err == nil && !notMnt && !isDeadMount(path) {
+				glog.Errorf("health monitor: refusing to stop the mount of volume %s at %s — its daemon still answers", volumeID, path)
+				return true
+			}
+			if err := ns.unmountForPod(volumeID, path, pm.(*podMount)); err != nil {
+				glog.Errorf("health monitor: failed to stop the dead mount at publish path %s: %v", path, err)
+				return true
+			}
+			vol.podMounts.Delete(path)
+			republished = true
+		} else if !ns.tearDownStalePublishBind(path, volumeID) {
+			// Volume.Publish short-circuits on any pre-existing mount; if we
+			// cannot tear the stale bind down, calling it would falsely
+			// claim success against the dead FUSE. Defer to the next sweep.
 			return true
 		}
-		if err := vol.Publish(vol.StagedPath, path, readOnly); err != nil {
+		source, err := ns.publish(vol, vol.StagedPath, path, readOnly)
+		if err != nil {
 			glog.Errorf("health monitor: failed to re-bind publish path %s for volume %s: %v", path, volumeID, err)
 			return true
 		}
 		glog.Infof("health monitor: successfully re-bound publish path %s for volume %s", path, volumeID)
+		republished = true
 
-		remountStaleFuseInContainers(path, vol.StagedPath, readOnly)
+		remountStaleFuseInContainers(path, source, readOnly)
 		return true
 	})
+	// A path can have changed between a bind and a mount of its own.
+	if republished {
+		if err := ns.saveMountState(vol); err != nil {
+			glog.Warningf("mount state: could not record the publish paths of volume %s: %v", volumeID, err)
+		}
+	}
 }
 
 func (ns *NodeServer) recoverVolume(volumeID string) {
@@ -294,7 +317,10 @@ func (ns *NodeServer) recoverVolume(volumeID string) {
 	}
 	var publishes []publishInfo
 	vol.publishPaths.Range(func(k, v interface{}) bool {
-		publishes = append(publishes, publishInfo{k.(string), v.(bool)})
+		// A pod's own mount does not depend on the staging mount.
+		if _, own := vol.podMounts.Load(k); !own {
+			publishes = append(publishes, publishInfo{k.(string), v.(bool)})
+		}
 		return true
 	})
 
@@ -402,6 +428,7 @@ func (ns *NodeServer) recoverVolume(volumeID string) {
 	}
 
 	// Step 6: Replace the volume in the map
+	newVol.takePodMounts(vol)
 	ns.volumes.Store(volumeID, newVol)
 	// The new mount belongs to the current mount service. Record that, so
 	// a restart does not look for it at the service of the old mount.

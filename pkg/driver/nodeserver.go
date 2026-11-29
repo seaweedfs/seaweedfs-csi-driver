@@ -87,6 +87,10 @@ type NodeServer struct {
 	// isMountPointFn reports whether a path is a mount point (injectable for tests).
 	isMountPointFn func(path string) (bool, error)
 
+	// mountedFn asks the current mount service whether it holds a mount of
+	// a volume at a target (injectable for tests).
+	mountedFn func(volumeID, targetPath string) (bool, error)
+
 	mountPointProbes sync.Map // map[string]*mountPointProbe
 }
 
@@ -284,7 +288,7 @@ func (ns *NodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublis
 	if vol.stagingLost {
 		return nil, status.Errorf(codes.Unavailable, "volume %s is not staged at %s until recovery mounts it again", volumeID, stagingTargetPath)
 	}
-	if err := vol.Publish(stagingTargetPath, targetPath, req.GetReadonly()); err != nil {
+	if _, err := ns.publish(vol, stagingTargetPath, targetPath, req.GetReadonly()); err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 	vol.AddPublishPath(targetPath, req.GetReadonly())
@@ -302,13 +306,9 @@ func (ns *NodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublis
 // differ from the one the node plugin now mounts through. If it is empty,
 // the owner is not known and the current mount service is asked.
 func (ns *NodeServer) rebuildVolumeFromStaging(volumeID string, stagingPath string, mountEndpoint string) (*Volume, error) {
-	unmountEndpoint := ns.Driver.mountEndpoint
-	if mountEndpoint != "" {
-		unmountEndpoint = mountEndpoint
-	}
-	client, err := mountmanager.NewClient(unmountEndpoint)
+	unmounter, err := ns.existingMountUnmounter(volumeID, stagingPath, mountEndpoint)
 	if err != nil {
-		return nil, fmt.Errorf("creating mount service client: %w", err)
+		return nil, err
 	}
 	return &Volume{
 		VolumeId:      volumeID,
@@ -317,14 +317,137 @@ func (ns *NodeServer) rebuildVolumeFromStaging(volumeID string, stagingPath stri
 		mountEndpoint: mountEndpoint,
 		localSocket:   mountmanager.LocalSocketPath(ns.Driver.volumeSocketDir, volumeID),
 		bindMountFn:   ns.bindMountFn,
-		unmounter: &mountServiceUnmounter{
-			client:     client,
-			volumeID:   volumeID,
-			targetPath: stagingPath,
-			retired:    unmountEndpoint != ns.Driver.mountEndpoint,
-		},
-		adopted: true,
+		unmounter:     unmounter,
+		adopted:       true,
 	}, nil
+}
+
+// existingMountUnmounter returns the unmounter of a mount that this node
+// plugin process did not start. The request goes to mountEndpoint, the mount
+// service that started the mount, or to the current one if that is not known.
+func (ns *NodeServer) existingMountUnmounter(volumeID, targetPath, mountEndpoint string) (Unmounter, error) {
+	unmountEndpoint := ns.Driver.mountEndpoint
+	if mountEndpoint != "" {
+		unmountEndpoint = mountEndpoint
+	}
+	client, err := mountmanager.NewClient(unmountEndpoint)
+	if err != nil {
+		return nil, fmt.Errorf("creating mount service client: %w", err)
+	}
+	return &mountServiceUnmounter{
+		client:     client,
+		volumeID:   volumeID,
+		targetPath: targetPath,
+		retired:    unmountEndpoint != ns.Driver.mountEndpoint,
+	}, nil
+}
+
+// stagedByOtherService reports whether the staging mount of the volume
+// belongs to a mount service other than the one the node plugin mounts
+// through now. Unless the node plugin made the mount through the current
+// service itself, that service is asked: it knows its own mounts, whatever
+// the mount state says or lacks. A mount service that cannot be asked, such
+// as one without the request, leaves the question open, and the staging
+// mount is then used as before. The caller holds the volume lock.
+func (ns *NodeServer) stagedByOtherService(vol *Volume) bool {
+	if vol.mountEndpoint == ns.Driver.mountEndpoint {
+		return false
+	}
+	mounted, err := ns.mountedByCurrentService(vol.VolumeId, vol.StagedPath)
+	if err != nil {
+		glog.Infof("volume %s: cannot ask the mount service whether it holds the mount at %s, using that mount: %v", vol.VolumeId, vol.StagedPath, err)
+		return false
+	}
+	if !mounted {
+		return true
+	}
+	if unmounter, err := ns.existingMountUnmounter(vol.VolumeId, vol.StagedPath, ns.Driver.mountEndpoint); err == nil {
+		vol.unmounter = unmounter
+		vol.mountEndpoint = ns.Driver.mountEndpoint
+	}
+	return false
+}
+
+func (ns *NodeServer) mountedByCurrentService(volumeID, targetPath string) (bool, error) {
+	if ns.mountedFn != nil {
+		return ns.mountedFn(volumeID, targetPath)
+	}
+	client, err := mountmanager.NewClient(ns.Driver.mountEndpoint)
+	if err != nil {
+		return false, err
+	}
+	resp, err := client.Mounted(&mountmanager.MountedRequest{VolumeID: volumeID, TargetPath: targetPath})
+	if err != nil {
+		return false, err
+	}
+	return resp.Mounted, nil
+}
+
+// publish makes the volume available at the target of a pod and returns the
+// path that the target shows: the staging mount for a bind of it, or the
+// target itself when the pod gets a mount of its own. A staging mount that
+// the current mount service does not hold gets no new pods, so that it can
+// end with the pods it has. The caller holds the volume lock.
+func (ns *NodeServer) publish(vol *Volume, stagingPath, targetPath string, readOnly bool) (string, error) {
+	if ns.stagedByOtherService(vol) {
+		return targetPath, ns.mountForPod(vol, targetPath, readOnly)
+	}
+	return stagingPath, vol.Publish(stagingPath, targetPath, readOnly)
+}
+
+// mountForPod publishes the volume to one pod with a mount of its own, at
+// the pod's target and through the current mount service. The caller holds
+// the volume lock.
+func (ns *NodeServer) mountForPod(vol *Volume, targetPath string, readOnly bool) error {
+	if isMnt, err := checkMount(targetPath); err != nil {
+		return err
+	} else if isMnt {
+		// maybe already mounted?
+		return nil
+	}
+
+	mounter, _, capacity, hasCapacity, err := ns.prepareMount(vol.VolumeId, vol.volContext, vol.readOnly || readOnly)
+	if err != nil {
+		return err
+	}
+	unmounter, err := mounter.MountForPod(targetPath)
+	if err != nil {
+		return err
+	}
+	pm := &podMount{
+		unmounter:     unmounter,
+		mountEndpoint: ns.Driver.mountEndpoint,
+		localSocket:   GetLocalSocket(ns.Driver.volumeSocketDir, podMountName(vol.VolumeId, targetPath)),
+	}
+	if hasCapacity {
+		if err := setQuota(pm.localSocket, capacity); err != nil {
+			glog.Warningf("failed to apply quota for volume %s at %s: %v", vol.VolumeId, targetPath, err)
+			if unmountErr := ns.unmountForPod(vol.VolumeId, targetPath, pm); unmountErr != nil {
+				glog.Errorf("failed to unmount volume %s from %s after quota failure: %v", vol.VolumeId, targetPath, unmountErr)
+			}
+			return err
+		}
+	}
+	vol.podMounts.Store(targetPath, pm)
+	glog.Infof("volume %s is mounted for the pod at %s: the mount at %s belongs to another mount service", vol.VolumeId, targetPath, vol.StagedPath)
+	return nil
+}
+
+// unmountForPod stops a pod's own mount through its mount service, checks
+// that the target is detached, and removes the mount's local socket and
+// cache dir.
+func (ns *NodeServer) unmountForPod(volumeID, targetPath string, pm *podMount) error {
+	if err := pm.unmounter.Unmount(); err != nil {
+		return fmt.Errorf("unmounting volume %s from %s: %w", volumeID, targetPath, err)
+	}
+	// A restarted mount service can acknowledge Unmount without knowing
+	// about the mount. Verify that the target is detached.
+	if err := mount.CleanupMountPoint(targetPath, mountutil, true); err != nil {
+		return fmt.Errorf("cleaning up %s for volume %s: %w", targetPath, volumeID, err)
+	}
+	resetStatfsProbe(targetPath)
+	CleanupVolumeResources(ns.Driver, podMountName(volumeID, targetPath))
+	return nil
 }
 
 // isPublishVolumeReadOnly reports whether the staging mount a publish adopts or
@@ -370,7 +493,12 @@ func (ns *NodeServer) NodeUnpublishVolume(ctx context.Context, req *csi.NodeUnpu
 	}
 
 	vol := volume.(*Volume)
-	if err := vol.Unpublish(targetPath); err != nil {
+	if pm, ok := vol.podMounts.Load(targetPath); ok {
+		if err := ns.unmountForPod(volumeID, targetPath, pm.(*podMount)); err != nil {
+			return nil, status.Error(codes.Internal, err.Error())
+		}
+		vol.podMounts.Delete(targetPath)
+	} else if err := vol.Unpublish(targetPath); err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 	vol.RemovePublishPath(targetPath)
@@ -626,32 +754,7 @@ func (ns *NodeServer) removeVolumeMutex(volumeID string) {
 // Both the mounter and capacity lookup are resolved via NodeServer fields so
 // tests can inject fakes that do not touch the real mount service or k8s API.
 func (ns *NodeServer) stageNewVolume(volumeID, stagingTargetPath string, volContext map[string]string, readOnly bool) (*Volume, error) {
-	effectiveVolContext := cloneVolumeContext(volContext)
-	persisted, err := ns.loadPersistedVolumeAttributes(context.Background(), volumeID)
-	if err != nil {
-		return nil, fmt.Errorf("reading persisted volume attributes for %s: %w", volumeID, err)
-	}
-	if len(persisted) > 0 {
-		mergePersistedVolumeAttributes(effectiveVolContext, persisted)
-	}
-	// Static PV attributes skip controller-side validation entirely, so the
-	// fully merged context is validated here — the last point before the
-	// mount command is built.
-	if err := validateConstrainedParameterValues(effectiveVolContext); err != nil {
-		return nil, fmt.Errorf("invalid argument: %w", err)
-	}
-	if err := validateWritebackDlmCombo(effectiveVolContext); err != nil {
-		return nil, fmt.Errorf("invalid argument: %w", err)
-	}
-	capacity, hasCapacity, err := ns.resolveVolumeCapacity(volumeID, effectiveVolContext)
-	if err != nil {
-		return nil, err
-	}
-	if hasCapacity {
-		effectiveVolContext[volumeCapacityKey] = strconv.FormatInt(capacity, 10)
-	}
-
-	mounter, err := ns.mounterFactory(volumeID, readOnly, ns.Driver, effectiveVolContext)
+	mounter, effectiveVolContext, capacity, hasCapacity, err := ns.prepareMount(volumeID, volContext, readOnly)
 	if err != nil {
 		return nil, err
 	}
@@ -679,6 +782,42 @@ func (ns *NodeServer) stageNewVolume(volumeID, stagingTargetPath string, volCont
 	}
 
 	return volume, nil
+}
+
+// prepareMount resolves what a new mount of the volume is made from: the
+// volume context with the persisted attributes and the capacity merged in,
+// the capacity if it is known, and a mounter for these settings.
+func (ns *NodeServer) prepareMount(volumeID string, volContext map[string]string, readOnly bool) (mounter Mounter, effectiveVolContext map[string]string, capacity int64, hasCapacity bool, err error) {
+	effectiveVolContext = cloneVolumeContext(volContext)
+	persisted, err := ns.loadPersistedVolumeAttributes(context.Background(), volumeID)
+	if err != nil {
+		return nil, nil, 0, false, fmt.Errorf("reading persisted volume attributes for %s: %w", volumeID, err)
+	}
+	if len(persisted) > 0 {
+		mergePersistedVolumeAttributes(effectiveVolContext, persisted)
+	}
+	// Static PV attributes skip controller-side validation entirely, so the
+	// fully merged context is validated here — the last point before the
+	// mount command is built.
+	if err := validateConstrainedParameterValues(effectiveVolContext); err != nil {
+		return nil, nil, 0, false, fmt.Errorf("invalid argument: %w", err)
+	}
+	if err := validateWritebackDlmCombo(effectiveVolContext); err != nil {
+		return nil, nil, 0, false, fmt.Errorf("invalid argument: %w", err)
+	}
+	capacity, hasCapacity, err = ns.resolveVolumeCapacity(volumeID, effectiveVolContext)
+	if err != nil {
+		return nil, nil, 0, false, err
+	}
+	if hasCapacity {
+		effectiveVolContext[volumeCapacityKey] = strconv.FormatInt(capacity, 10)
+	}
+
+	mounter, err = ns.mounterFactory(volumeID, readOnly, ns.Driver, effectiveVolContext)
+	if err != nil {
+		return nil, nil, 0, false, err
+	}
+	return mounter, effectiveVolContext, capacity, hasCapacity, nil
 }
 
 func cloneVolumeContext(volContext map[string]string) map[string]string {

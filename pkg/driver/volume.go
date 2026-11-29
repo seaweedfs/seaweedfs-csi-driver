@@ -2,6 +2,7 @@ package driver
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"sync"
@@ -35,6 +36,9 @@ type Volume struct {
 	publishPaths sync.Map          // targetPath (string) -> bool (readOnly)
 	volContext   map[string]string // volume context stored for re-staging
 	readOnly     bool              // FUSE-level readOnly flag
+	// podMounts holds the publish paths that are weed mounts of their own
+	// instead of binds of the staging mount: targetPath (string) -> *podMount
+	podMounts sync.Map
 	// stagingLost marks a volume restored while only its pod binds were
 	// mounted; it publishes again once recovery re-stages it.
 	stagingLost bool
@@ -46,6 +50,17 @@ type Volume struct {
 	// staging path to the pod-specific target path. Populated by the
 	// NodeServer that owns this volume; tests override it with a fake.
 	bindMountFn BindMountFn
+}
+
+// podMount is a weed mount of a volume that serves a single pod at its
+// publish target. A pod gets one while other pods still use a staging mount
+// that belongs to a mount service the node plugin no longer mounts through.
+type podMount struct {
+	unmounter Unmounter
+	// mountEndpoint is the mount service that started the mount.
+	mountEndpoint string
+	// unix socket used to manage the mount
+	localSocket string
 }
 
 func NewVolume(volumeID string, mounter Mounter, driver *SeaweedFsDriver) *Volume {
@@ -113,8 +128,20 @@ func defaultBindMount(source, target string, readOnly bool) error {
 	return mountutil.Mount(source, target, "", mountOptions)
 }
 
+// Quota applies the capacity to every mount of the volume on the node.
 func (vol *Volume) Quota(sizeByte int64) error {
-	target := fmt.Sprintf("passthrough:///unix://%s", vol.localSocket)
+	err := setQuota(vol.localSocket, sizeByte)
+	vol.podMounts.Range(func(_, pm any) bool {
+		err = errors.Join(err, setQuota(pm.(*podMount).localSocket, sizeByte))
+		return true
+	})
+	return err
+}
+
+// setQuota tells the weed mount that listens on localSocket the capacity
+// of its collection.
+func setQuota(localSocket string, sizeByte int64) error {
+	target := fmt.Sprintf("passthrough:///unix://%s", localSocket)
 	dialOption := grpc.WithTransportCredentials(insecure.NewCredentials())
 
 	clientConn, err := grpc.Dial(target, dialOption)
@@ -158,6 +185,18 @@ func (vol *Volume) HasPublishPath(path string) bool {
 
 func (vol *Volume) RemovePublishPath(path string) {
 	vol.publishPaths.Delete(path)
+}
+
+// takePodMounts makes vol track the pod mounts of the volume object it
+// replaces. They outlive a staging mount: none of them depends on it.
+func (vol *Volume) takePodMounts(replaced *Volume) {
+	replaced.podMounts.Range(func(path, pm any) bool {
+		if readOnly, ok := replaced.publishPaths.Load(path); ok {
+			vol.publishPaths.Store(path, readOnly)
+		}
+		vol.podMounts.Store(path, pm)
+		return true
+	})
 }
 
 func (vol *Volume) Unstage(stagingTargetPath string) error {
