@@ -853,6 +853,19 @@ func TestRepublishWhileStagingLost(t *testing.T) {
 	if !slices.Equal(mounter.podMounts, []string{target}) {
 		t.Errorf("mounted for the pod at %v, want one mount at %s", mounter.podMounts, target)
 	}
+	// Restored after a restart, the lost staging mount can be recorded for
+	// the current service while the pod's mount is still tracked.
+	tracked.(*Volume).mountEndpoint = currentEndpoint
+	binds := recordBinds(t, ns)
+	if err := mountutil.Unmount(target); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ns.NodePublishVolume(ctx, publishRequest(stage, target)); err != nil {
+		t.Fatalf("publish after the pod's mount went away: %v", err)
+	}
+	if !slices.Equal(mounter.podMounts, []string{target, target}) || len(*binds) != 0 {
+		t.Errorf("mounted for the pod at %v and bound %v, want a second mount at %s and no bind", mounter.podMounts, *binds, target)
+	}
 	other := filepath.Join(t.TempDir(), "other")
 	if _, err := ns.NodePublishVolume(ctx, publishRequest(stage, other)); status.Code(err) != codes.Unavailable {
 		t.Errorf("publish of a new target while staging is lost = %v, want Unavailable", err)
