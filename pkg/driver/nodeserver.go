@@ -394,6 +394,9 @@ func (ns *NodeServer) mountedByCurrentService(volumeID, targetPath string) (bool
 // end with the pods it has. Once it has none, the volume is staged through
 // the current service instead. The caller holds the volume lock.
 func (ns *NodeServer) publish(vol *Volume, stagingPath, targetPath string, readOnly bool) (string, error) {
+	if _, own := vol.podMounts.Load(targetPath); own {
+		return targetPath, ns.mountForPod(vol, targetPath, readOnly)
+	}
 	if ns.stagedByOtherService(vol) {
 		if !ns.canRestage(vol) {
 			return targetPath, ns.mountForPod(vol, targetPath, readOnly)
