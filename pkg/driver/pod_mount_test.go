@@ -439,9 +439,11 @@ func TestMonitorRepublishesDeadPodMount(t *testing.T) {
 		probe         error
 		statfs        error
 		stagingMoved  bool
+		stagingDown   bool
 		wantPodMounts int
 		wantBinds     int
 	}{
+		"staging hangs":                      {statfs: syscall.ENOTCONN, stagingDown: true, stagingMoved: true, wantPodMounts: 2},
 		"staging still with another service": {statfs: syscall.ENOTCONN, wantPodMounts: 2},
 		"staging with the current service":   {statfs: syscall.ENOTCONN, stagingMoved: true, wantPodMounts: 1, wantBinds: 1},
 		"daemon still answers":               {wantPodMounts: 1},
@@ -465,7 +467,7 @@ func TestMonitorRepublishesDeadPodMount(t *testing.T) {
 			isLikelyNotMountPointFn = func(string) (bool, error) { return false, tc.probe }
 			statfsFn = func(string) error { return tc.statfs }
 			t.Cleanup(func() { isLikelyNotMountPointFn, statfsFn = origMountPoint, origStatfs })
-			ns.isHealthyFn = func(path string) bool { return path != target }
+			ns.isHealthyFn = func(path string) bool { return path != target && (path != stage || !tc.stagingDown) }
 			stagingMoved = tc.stagingMoved
 			ns.retryPublishPaths(stagedVolumeID)
 
