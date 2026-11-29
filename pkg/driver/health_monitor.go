@@ -147,6 +147,9 @@ func (ns *NodeServer) performVolumeHealthCheck(volumeID string) {
 	if !ns.checkHealth(vol.StagedPath) {
 		glog.Warningf("health monitor: detected unhealthy staging mount for volume %s at %s", volumeID, vol.StagedPath)
 		ns.recoverVolume(volumeID)
+		if vol.hasPodMounts() {
+			ns.retryPublishPaths(volumeID)
+		}
 		return
 	}
 
@@ -227,8 +230,10 @@ func (ns *NodeServer) retryPublishPaths(volumeID string) {
 	vol := val.(*Volume)
 
 	// If staging has died since the sweep, let the next tick's
-	// full-recovery path handle it instead of fighting the race here.
-	if !ns.checkHealth(vol.StagedPath) {
+	// full-recovery path handle the binds instead of fighting the race
+	// here. A pod's own mount does not depend on staging.
+	stagingHealthy := ns.checkHealth(vol.StagedPath)
+	if !stagingHealthy && !vol.hasPodMounts() {
 		glog.Infof("health monitor: staging for volume %s became unhealthy before publish retry; deferring to full recovery", volumeID)
 		return
 	}
@@ -237,11 +242,12 @@ func (ns *NodeServer) retryPublishPaths(volumeID string) {
 	vol.publishPaths.Range(func(k, v interface{}) bool {
 		path := k.(string)
 		readOnly := v.(bool)
-		if ns.checkHealth(path) {
+		pm, own := vol.podMounts.Load(path)
+		if (!stagingHealthy && !own) || ns.checkHealth(path) {
 			return true
 		}
 		glog.Warningf("health monitor: re-binding publish path %s for volume %s", path, volumeID)
-		if pm, own := vol.podMounts.Load(path); own {
+		if own {
 			// Only this pod uses the mount, and a failed probe is no
 			// proof that its daemon is gone.
 			if notMnt, err := isLikelyNotMountPointFn(path); err == nil && !notMnt && !isDeadMount(path) {
@@ -263,7 +269,13 @@ func (ns *NodeServer) retryPublishPaths(volumeID string) {
 			// claim success against the dead FUSE. Defer to the next sweep.
 			return true
 		}
-		source, err := ns.publish(vol, vol.StagedPath, path, readOnly)
+		source := path
+		var err error
+		if stagingHealthy {
+			source, err = ns.publish(vol, vol.StagedPath, path, readOnly)
+		} else {
+			err = ns.mountForPod(vol, path, readOnly)
+		}
 		if err != nil {
 			glog.Errorf("health monitor: failed to re-bind publish path %s for volume %s: %v", path, volumeID, err)
 			return true
