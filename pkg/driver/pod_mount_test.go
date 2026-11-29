@@ -871,3 +871,33 @@ func TestRepublishWhileStagingLost(t *testing.T) {
 		t.Errorf("publish of a new target while staging is lost = %v, want Unavailable", err)
 	}
 }
+
+// A pod's mount that got no quota and could not be stopped either keeps
+// failing a repeated publish until the quota is set, also while the
+// capacity cannot be read.
+func TestPodMountQuotaRetryNeedsCapacity(t *testing.T) {
+	ctx := context.Background()
+	oldEndpoint, _ := startFakeMountService(t)
+	stage, stateDir, _ := stagedThrough(t, oldEndpoint)
+	mounter := &fakeMounter{podUnmountErr: errors.New("busy")}
+	ns := restartNodeServer(t, stateDir, currentEndpoint, stage, mounter)
+	ns.mountedFn = func(string, string) (bool, error) { return false, nil }
+	ns.fuseMountsFn = func() (map[string]string, error) { return nil, errors.New("no mount table") }
+	ns.capacityFn = func(string) (int64, error) { return 1 << 30, nil }
+
+	target := filepath.Join(t.TempDir(), "target")
+	if _, err := ns.NodePublishVolume(ctx, publishRequest(stage, target)); err == nil {
+		t.Fatal("publish succeeded although the quota could not be set")
+	}
+	ns.capacityFn = func(string) (int64, error) { return 0, errors.New("orchestrator API unavailable") }
+	if _, err := ns.NodePublishVolume(ctx, publishRequest(stage, target)); err == nil {
+		t.Fatal("repeated publish succeeded without setting the quota")
+	}
+	tracked, _ := ns.volumes.Load(stagedVolumeID)
+	if pm, ok := tracked.(*Volume).podMounts.Load(target); !ok || !pm.(*podMount).quotaFailed {
+		t.Error("the pod's mount is no longer tracked as missing its quota")
+	}
+	if !slices.Equal(mounter.podMounts, []string{target}) {
+		t.Errorf("mounted for the pod at %v, want one mount at %s", mounter.podMounts, target)
+	}
+}
