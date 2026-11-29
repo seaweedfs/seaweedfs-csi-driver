@@ -252,6 +252,37 @@ func (m *Manager) Unmount(req *UnmountRequest) (*UnmountResponse, error) {
 	return &UnmountResponse{}, nil
 }
 
+// Mounted reports whether this service runs a weed mount process for the
+// volume at the target. With it a node plugin can tell the mounts of its
+// mount service from those of another mount service on the node. Like Mount
+// and Unmount it waits for a running operation on the volume.
+func (m *Manager) Mounted(req *MountedRequest) (*MountedResponse, error) {
+	if req == nil {
+		return nil, errors.New("mounted request is nil")
+	}
+	if req.VolumeID == "" {
+		return nil, errors.New("volumeId is required")
+	}
+	if req.TargetPath == "" {
+		return nil, errors.New("targetPath is required")
+	}
+
+	volumeLock := m.volumeLocks.get(req.VolumeID)
+	volumeLock.Lock()
+	defer volumeLock.Unlock()
+
+	entry := m.getMount(filepath.Clean(req.TargetPath))
+	if entry == nil || entry.volumeID != req.VolumeID {
+		return &MountedResponse{}, nil
+	}
+	select {
+	case <-entry.process.exited:
+		return &MountedResponse{}, nil
+	default:
+		return &MountedResponse{Mounted: true}, nil
+	}
+}
+
 func (m *Manager) getMount(target string) *mountEntry {
 	m.mu.Lock()
 	defer m.mu.Unlock()
