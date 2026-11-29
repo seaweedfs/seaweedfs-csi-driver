@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -19,6 +20,10 @@ type Unmounter interface {
 
 type Mounter interface {
 	Mount(target string) (Unmounter, error)
+	// MountForPod mounts the volume once more, at the publish target of a
+	// single pod. The mount gets a local socket and a cache dir of its own,
+	// so it can run next to the other mounts of the volume on the node.
+	MountForPod(target string) (Unmounter, error)
 }
 
 type mountServiceMounter struct {
@@ -59,6 +64,23 @@ func newMounter(volumeID string, readOnly bool, driver *SeaweedFsDriver, volCont
 }
 
 func (m *mountServiceMounter) Mount(target string) (Unmounter, error) {
+	return m.mount(target, m.volumeID)
+}
+
+func (m *mountServiceMounter) MountForPod(target string) (Unmounter, error) {
+	return m.mount(target, podMountName(m.volumeID, target))
+}
+
+// podMountName is what the local socket and the cache dir of a pod's own
+// mount are named after. Those of the staging mount are named after the
+// volume ID alone.
+func podMountName(volumeID, target string) string {
+	return volumeID + "\x00" + filepath.Clean(target)
+}
+
+// mount asks the mount service for a mount of the volume at target. The
+// mount's local socket and cache dir are named after name.
+func (m *mountServiceMounter) mount(target, name string) (Unmounter, error) {
 	if target == "" {
 		return nil, fmt.Errorf("target path is required")
 	}
@@ -68,8 +90,8 @@ func (m *mountServiceMounter) Mount(target string) (Unmounter, error) {
 		filers[i] = string(address)
 	}
 
-	cacheDir := GetCacheDir(m.driver.CacheDir, m.volumeID)
-	localSocket := GetLocalSocket(m.driver.volumeSocketDir, m.volumeID)
+	cacheDir := GetCacheDir(m.driver.CacheDir, name)
+	localSocket := GetLocalSocket(m.driver.volumeSocketDir, name)
 
 	args, err := m.buildMountArgs(target, cacheDir, localSocket, filers)
 	if err != nil {

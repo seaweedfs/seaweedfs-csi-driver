@@ -24,6 +24,9 @@ type mountState struct {
 	// A record written before this field existed has none, and neither
 	// has the record of a mount that was adopted without a record.
 	MountEndpoint string `json:"mountEndpoint,omitempty"`
+	// PodMounts lists the publish paths that are mounts of their own, each
+	// with the mount service that started it.
+	PodMounts map[string]string `json:"podMounts,omitempty"`
 }
 
 func mountStateName(volumeID string) string {
@@ -50,6 +53,13 @@ func (ns *NodeServer) saveMountState(vol *Volume) error {
 		state.PublishPaths[path.(string)] = readOnly.(bool)
 		return true
 	})
+	vol.podMounts.Range(func(path, pm any) bool {
+		if state.PodMounts == nil {
+			state.PodMounts = make(map[string]string)
+		}
+		state.PodMounts[path.(string)] = pm.(*podMount).mountEndpoint
+		return true
+	})
 
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
@@ -74,6 +84,17 @@ func validRecordedEndpoint(endpoint string) bool {
 	}
 	_, err := mountmanager.NewClient(endpoint)
 	return err == nil
+}
+
+// validEndpoints reports whether that holds for the mount service of the
+// staging mount and of every pod mount.
+func (state *mountState) validEndpoints() bool {
+	for _, endpoint := range state.PodMounts {
+		if !validRecordedEndpoint(endpoint) {
+			return false
+		}
+	}
+	return validRecordedEndpoint(state.MountEndpoint)
 }
 
 func (ns *NodeServer) removeMountState(volumeID string) error {
@@ -121,7 +142,7 @@ func (ns *NodeServer) restoreMountState(listMounts func() (map[string]string, er
 		if err := json.Unmarshal(data, &state); err != nil || state.VolumeID == "" ||
 			state.StagingPath == "" ||
 			entry.Name() != mountStateName(state.VolumeID) || state.Context == nil ||
-			!validRecordedEndpoint(state.MountEndpoint) {
+			!state.validEndpoints() {
 			glog.Warningf("mount state: invalid record %s", entry.Name())
 			continue
 		}
@@ -149,6 +170,21 @@ func (ns *NodeServer) restoreMountState(listMounts func() (map[string]string, er
 		vol.stagingLost = mounts[stagingPath] == ""
 		for target, readOnly := range published {
 			vol.AddPublishPath(target, readOnly)
+		}
+		for target, mountEndpoint := range state.PodMounts {
+			target = filepath.Clean(target)
+			if _, ok := published[target]; !ok {
+				continue
+			}
+			unmounter, err := ns.existingMountUnmounter(state.VolumeID, target, mountEndpoint)
+			if err != nil {
+				return err
+			}
+			vol.podMounts.Store(target, &podMount{
+				unmounter:     unmounter,
+				mountEndpoint: mountEndpoint,
+				localSocket:   GetLocalSocket(ns.Driver.volumeSocketDir, podMountName(state.VolumeID, target)),
+			})
 		}
 		ns.volumes.Store(state.VolumeID, vol)
 		glog.Infof("mount state: restored tracking for volume %s at %s", state.VolumeID, stagingPath)
