@@ -792,3 +792,25 @@ func TestRestageFailureLeavesStagingToRecovery(t *testing.T) {
 			mounter.mountCalls, *binds, mounter.podMounts, target)
 	}
 }
+
+// The new staging mount is recorded for the current mount service even when
+// the pod's bind of it fails, so that a restart unstages it there.
+func TestRestageSavesStateOnBindFailure(t *testing.T) {
+	ctx := context.Background()
+	oldEndpoint, oldUnmounts := startFakeMountService(t)
+	stage, stateDir, _ := stagedThrough(t, oldEndpoint)
+	ns := restartNodeServer(t, stateDir, currentEndpoint, stage, &fakeMounter{})
+	ns.mountedFn = func(string, string) (bool, error) { return false, nil }
+	ns.fuseMountsFn = func() (map[string]string, error) { return map[string]string{stage: "0:12"}, nil }
+	tracked, _ := ns.volumes.Load(stagedVolumeID)
+	tracked.(*Volume).bindMountFn = func(_, _ string, _ bool) error { return errors.New("bind failed") }
+
+	target := filepath.Join(t.TempDir(), "target")
+	if _, err := ns.NodePublishVolume(ctx, publishRequest(stage, target)); err == nil {
+		t.Fatal("publish succeeded although the bind failed")
+	}
+	expectUnmount(t, oldUnmounts, stage)
+	if state := readMountState(t, stateDir); state.MountEndpoint != currentEndpoint {
+		t.Errorf("recorded the staging mount for %q, want %q", state.MountEndpoint, currentEndpoint)
+	}
+}
