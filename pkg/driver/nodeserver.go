@@ -292,6 +292,9 @@ func (ns *NodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublis
 	if _, own := vol.podMounts.Load(targetPath); vol.stagingLost && !own {
 		return nil, status.Errorf(codes.Unavailable, "volume %s is not staged at %s until recovery mounts it again", volumeID, stagingTargetPath)
 	}
+	if recorded, ok := vol.publishPaths.Load(targetPath); ok && recorded.(bool) != req.GetReadonly() {
+		return nil, status.Errorf(codes.AlreadyExists, "volume %s is published at %s with readonly=%v", volumeID, targetPath, recorded)
+	}
 	if _, err := ns.publish(vol, stagingTargetPath, targetPath, req.GetReadonly()); err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}

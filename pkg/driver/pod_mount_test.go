@@ -934,3 +934,38 @@ func TestPodMountQuotaFailureKeepsTrackedPath(t *testing.T) {
 		t.Errorf("stopped the mounts at %v, want %s and %s", mounter.podUnmounts, repaired, fresh)
 	}
 }
+
+// A repeated publish that asks for another readonly flag than the target
+// was published with is refused, for a pod's mount and for a bind alike.
+func TestRepublishWithOtherReadonlyFlag(t *testing.T) {
+	ctx := context.Background()
+	oldEndpoint, _ := startFakeMountService(t)
+	stage, stateDir, _ := stagedThrough(t, oldEndpoint)
+	mounter := &fakeMounter{}
+	ns := restartNodeServer(t, stateDir, currentEndpoint, stage, mounter)
+	ns.mountedFn = func(string, string) (bool, error) { return false, nil }
+	ns.fuseMountsFn = func() (map[string]string, error) { return nil, errors.New("no mount table") }
+
+	podTarget := filepath.Join(t.TempDir(), "pod")
+	if _, err := ns.NodePublishVolume(ctx, publishRequest(stage, podTarget)); err != nil {
+		t.Fatalf("publish: %v", err)
+	}
+	tracked, _ := ns.volumes.Load(stagedVolumeID)
+	vol := tracked.(*Volume)
+	bindTarget := filepath.Join(t.TempDir(), "bind")
+	vol.AddPublishPath(bindTarget, true)
+
+	for target, readOnly := range map[string]bool{podTarget: false, bindTarget: true} {
+		req := publishRequest(stage, target)
+		req.Readonly = !readOnly
+		if _, err := ns.NodePublishVolume(ctx, req); status.Code(err) != codes.AlreadyExists {
+			t.Errorf("publish of %s with readonly=%v = %v, want AlreadyExists", target, !readOnly, err)
+		}
+		if recorded, _ := vol.publishPaths.Load(target); recorded != readOnly {
+			t.Errorf("%s is recorded with readonly=%v, want %v", target, recorded, readOnly)
+		}
+	}
+	if !slices.Equal(mounter.podMounts, []string{podTarget}) {
+		t.Errorf("mounted for the pod at %v, want one mount at %s", mounter.podMounts, podTarget)
+	}
+}
