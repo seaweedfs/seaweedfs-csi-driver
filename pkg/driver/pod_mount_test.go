@@ -972,36 +972,53 @@ func TestRepublishWithOtherReadonlyFlag(t *testing.T) {
 
 // A pod's mount that got no quota and could not be stopped is recorded, so
 // that a node plugin restarted before the publish is repeated sets the
-// quota again instead of taking the mount for a bind.
+// quota again instead of taking the mount for a bind, also when the staging
+// mount is gone.
 func TestMountStateRestoresPodMountWithoutQuota(t *testing.T) {
-	ctx := context.Background()
-	oldEndpoint, _ := startFakeMountService(t)
-	stage, stateDir, _ := stagedThrough(t, oldEndpoint)
-	mounter := &fakeMounter{podUnmountErr: errors.New("busy")}
-	ns := restartNodeServer(t, stateDir, currentEndpoint, stage, mounter)
-	ns.mountedFn = func(string, string) (bool, error) { return false, nil }
-	ns.fuseMountsFn = func() (map[string]string, error) { return nil, errors.New("no mount table") }
-	ns.capacityFn = func(string) (int64, error) { return 1 << 30, nil }
+	for _, stagingMounted := range []bool{true, false} {
+		t.Run(fmt.Sprintf("staging mounted=%v", stagingMounted), func(t *testing.T) {
+			ctx := context.Background()
+			oldEndpoint, _ := startFakeMountService(t)
+			stage, stateDir, _ := stagedThrough(t, oldEndpoint)
+			mounter := &fakeMounter{podUnmountErr: errors.New("busy")}
+			ns := restartNodeServer(t, stateDir, currentEndpoint, stage, mounter)
+			ns.mountedFn = func(string, string) (bool, error) { return false, nil }
+			ns.fuseMountsFn = func() (map[string]string, error) { return nil, errors.New("no mount table") }
+			ns.capacityFn = func(string) (int64, error) { return 1 << 30, nil }
 
-	target := filepath.Join(t.TempDir(), "target")
-	if _, err := ns.NodePublishVolume(ctx, publishRequest(stage, target)); err == nil {
-		t.Fatal("publish succeeded although the quota could not be set")
-	}
-	if state := readMountState(t, stateDir); !slices.Equal(state.QuotaFailed, []string{target}) {
-		t.Fatalf("recorded pod mounts without quota %v, want %s", state.QuotaFailed, target)
-	}
+			target := filepath.Join(t.TempDir(), "target")
+			if _, err := ns.NodePublishVolume(ctx, publishRequest(stage, target)); err == nil {
+				t.Fatal("publish succeeded although the quota could not be set")
+			}
+			if state := readMountState(t, stateDir); !slices.Equal(state.QuotaFailed, []string{target}) {
+				t.Fatalf("recorded pod mounts without quota %v, want %s", state.QuotaFailed, target)
+			}
 
-	restarted := restartNodeServer(t, stateDir, currentEndpoint, stage, &fakeMounter{}, target)
-	restarted.capacityFn = ns.capacityFn
-	binds := recordBinds(t, restarted)
-	tracked, _ := restarted.volumes.Load(stagedVolumeID)
-	if pm, ok := tracked.(*Volume).podMounts.Load(target); !ok || !pm.(*podMount).quotaFailed {
-		t.Fatalf("the restored pod mount at %s is tracked=%v, want tracked as missing its quota", target, ok)
-	}
-	if _, err := restarted.NodePublishVolume(ctx, publishRequest(stage, target)); err == nil {
-		t.Error("repeated publish after a restart succeeded without setting the quota")
-	}
-	if len(*binds) != 0 {
-		t.Errorf("bound %v over the pod's mount", *binds)
+			restarted := newTestNodeServer(t, &fakeMounter{})
+			restarted.Driver.MountStateDir = stateDir
+			restarted.Driver.mountEndpoint = currentEndpoint
+			restarted.Driver.volumeSocketDir = t.TempDir()
+			restarted.capacityFn = ns.capacityFn
+			if err := restarted.restoreMountState(func() (map[string]string, error) {
+				mounts := map[string]string{target: "0:13"}
+				if stagingMounted {
+					mounts[stage] = "0:12"
+				}
+				return mounts, nil
+			}); err != nil {
+				t.Fatalf("restore after restart: %v", err)
+			}
+			binds := recordBinds(t, restarted)
+			tracked, _ := restarted.volumes.Load(stagedVolumeID)
+			if pm, ok := tracked.(*Volume).podMounts.Load(target); !ok || !pm.(*podMount).quotaFailed {
+				t.Fatalf("the restored pod mount at %s is tracked=%v, want tracked as missing its quota", target, ok)
+			}
+			if _, err := restarted.NodePublishVolume(ctx, publishRequest(stage, target)); err == nil {
+				t.Error("repeated publish after a restart succeeded without setting the quota")
+			}
+			if len(*binds) != 0 {
+				t.Errorf("bound %v over the pod's mount", *binds)
+			}
+		})
 	}
 }
