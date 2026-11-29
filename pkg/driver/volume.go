@@ -61,6 +61,9 @@ type podMount struct {
 	mountEndpoint string
 	// unix socket used to manage the mount
 	localSocket string
+	// quotaFailed marks a mount whose quota could not be set and that
+	// could not be stopped either; a repeated publish sets the quota again.
+	quotaFailed bool
 }
 
 func NewVolume(volumeID string, mounter Mounter, driver *SeaweedFsDriver) *Volume {

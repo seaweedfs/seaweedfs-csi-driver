@@ -489,9 +489,15 @@ func (ns *NodeServer) restageVolume(vol *Volume) error {
 // the pod's target and through the current mount service. The caller holds
 // the volume lock.
 func (ns *NodeServer) mountForPod(vol *Volume, targetPath string, readOnly bool) error {
-	if isMnt, err := checkMount(targetPath); err != nil {
+	isMnt, err := checkMount(targetPath)
+	if err != nil {
 		return err
-	} else if isMnt {
+	}
+	var pm *podMount
+	if tracked, ok := vol.podMounts.Load(targetPath); ok {
+		pm = tracked.(*podMount)
+	}
+	if isMnt && (pm == nil || !pm.quotaFailed) {
 		// maybe already mounted?
 		return nil
 	}
@@ -500,24 +506,31 @@ func (ns *NodeServer) mountForPod(vol *Volume, targetPath string, readOnly bool)
 	if err != nil {
 		return err
 	}
-	unmounter, err := mounter.MountForPod(targetPath)
-	if err != nil {
-		return err
-	}
-	pm := &podMount{
-		unmounter:     unmounter,
-		mountEndpoint: ns.Driver.mountEndpoint,
-		localSocket:   GetLocalSocket(ns.Driver.volumeSocketDir, podMountName(vol.VolumeId, targetPath)),
+	if !isMnt {
+		unmounter, err := mounter.MountForPod(targetPath)
+		if err != nil {
+			return err
+		}
+		pm = &podMount{
+			unmounter:     unmounter,
+			mountEndpoint: ns.Driver.mountEndpoint,
+			localSocket:   GetLocalSocket(ns.Driver.volumeSocketDir, podMountName(vol.VolumeId, targetPath)),
+		}
 	}
 	if hasCapacity {
 		if err := setQuota(pm.localSocket, capacity); err != nil {
 			glog.Warningf("failed to apply quota for volume %s at %s: %v", vol.VolumeId, targetPath, err)
 			if unmountErr := ns.unmountForPod(vol.VolumeId, targetPath, pm); unmountErr != nil {
 				glog.Errorf("failed to unmount volume %s from %s after quota failure: %v", vol.VolumeId, targetPath, unmountErr)
+				pm.quotaFailed = true
+				vol.podMounts.Store(targetPath, pm)
+			} else {
+				vol.podMounts.Delete(targetPath)
 			}
 			return err
 		}
 	}
+	pm.quotaFailed = false
 	vol.podMounts.Store(targetPath, pm)
 	glog.Infof("volume %s is mounted for the pod at %s: the mount at %s belongs to another mount service", vol.VolumeId, targetPath, vol.StagedPath)
 	return nil
