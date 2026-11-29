@@ -91,6 +91,10 @@ type NodeServer struct {
 	// a volume at a target (injectable for tests).
 	mountedFn func(volumeID, targetPath string) (bool, error)
 
+	// fuseMountsFn lists the FUSE mounts that the node plugin sees, mount
+	// point to device (injectable for tests).
+	fuseMountsFn func() (map[string]string, error)
+
 	mountPointProbes sync.Map // map[string]*mountPointProbe
 }
 
@@ -387,12 +391,98 @@ func (ns *NodeServer) mountedByCurrentService(volumeID, targetPath string) (bool
 // path that the target shows: the staging mount for a bind of it, or the
 // target itself when the pod gets a mount of its own. A staging mount that
 // the current mount service does not hold gets no new pods, so that it can
-// end with the pods it has. The caller holds the volume lock.
+// end with the pods it has. Once it has none, the volume is staged through
+// the current service instead. The caller holds the volume lock.
 func (ns *NodeServer) publish(vol *Volume, stagingPath, targetPath string, readOnly bool) (string, error) {
 	if ns.stagedByOtherService(vol) {
-		return targetPath, ns.mountForPod(vol, targetPath, readOnly)
+		if !ns.canRestage(vol) {
+			return targetPath, ns.mountForPod(vol, targetPath, readOnly)
+		}
+		if err := ns.restageVolume(vol); err != nil {
+			return "", err
+		}
 	}
 	return stagingPath, vol.Publish(stagingPath, targetPath, readOnly)
+}
+
+// canRestage reports whether the staging mount of another mount service can
+// make way for one of the current service. No pod may use it, and its mount
+// service has to be known and to answer. A mount service unmounts the target
+// of a weed mount process after that process has exited. Only the service
+// itself can be waited for to finish that; an unmount that comes later would
+// detach the mount that has replaced the old one at the staging path. A
+// mount whose service is gone is dead, and recovery stages the volume again.
+func (ns *NodeServer) canRestage(vol *Volume) bool {
+	if vol.mountEndpoint == "" || ns.stagingMountInUse(vol) {
+		return false
+	}
+	client, err := mountmanager.NewClient(vol.mountEndpoint)
+	if err == nil {
+		err = client.Ping()
+	}
+	if err != nil {
+		glog.Infof("volume %s: the mount service of the mount at %s does not answer, leaving the mount: %v", vol.VolumeId, vol.StagedPath, err)
+	}
+	return err == nil
+}
+
+// stagingMountInUse reports whether a pod may still use the staging mount:
+// a publish path is tracked as a bind of it, or another mount on the node
+// shows the same filesystem, which is the test kubelet applies before it
+// unstages a volume. That also finds binds this node plugin does not track
+// and the subPath binds kubelet makes. If the mounts cannot be listed or
+// the staging mount is not among them, the mount counts as in use.
+func (ns *NodeServer) stagingMountInUse(vol *Volume) bool {
+	bound := false
+	vol.publishPaths.Range(func(path, _ any) bool {
+		_, own := vol.podMounts.Load(path)
+		bound = !own
+		return !bound
+	})
+	if bound {
+		return true
+	}
+
+	listMounts := ns.fuseMountsFn
+	if listMounts == nil {
+		listMounts = currentFuseMounts
+	}
+	mounts, err := listMounts()
+	if err != nil {
+		glog.Warningf("volume %s: cannot list the mounts that use %s: %v", vol.VolumeId, vol.StagedPath, err)
+		return true
+	}
+	device := mounts[vol.StagedPath]
+	if device == "" {
+		return true
+	}
+	for path, pathDevice := range mounts {
+		if pathDevice == device && path != vol.StagedPath {
+			return true
+		}
+	}
+	return false
+}
+
+// restageVolume moves the staging mount of the volume to the current mount
+// service: the mount that another service holds is stopped through that
+// service, and the volume is staged again at the same path. The caller holds
+// the volume lock and has checked canRestage.
+func (ns *NodeServer) restageVolume(vol *Volume) error {
+	stagingPath := vol.StagedPath
+	glog.Infof("volume %s: no pod uses the mount of another mount service at %s, staging through the current one", vol.VolumeId, stagingPath)
+	if err := vol.Unstage(stagingPath); err != nil {
+		return err
+	}
+	fresh, err := ns.stageNewVolume(vol.VolumeId, stagingPath, vol.volContext, vol.readOnly)
+	if err != nil {
+		// Nothing is mounted at the staging path until recovery stages
+		// the volume again, so nothing can be bound from it.
+		vol.stagingLost = true
+		return fmt.Errorf("staging volume %s through the current mount service: %w", vol.VolumeId, err)
+	}
+	vol.takeStagingMount(fresh)
+	return nil
 }
 
 // mountForPod publishes the volume to one pod with a mount of its own, at
@@ -502,6 +592,13 @@ func (ns *NodeServer) NodeUnpublishVolume(ctx context.Context, req *csi.NodeUnpu
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 	vol.RemovePublishPath(targetPath)
+	if vol.hasPodMounts() && ns.stagedByOtherService(vol) && ns.canRestage(vol) {
+		// Pods with mounts of their own still use the volume, so kubelet
+		// will not unstage it. Later pods share one mount again.
+		if err := ns.restageVolume(vol); err != nil {
+			glog.Warningf("volume %s stays without a staging mount until recovery: %v", volumeID, err)
+		}
+	}
 	if err := ns.saveMountState(vol); err != nil {
 		// Restore skips detached publish targets. Allow kubelet to unstage
 		// the volume even if the journal cannot be rewritten.
