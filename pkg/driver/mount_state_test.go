@@ -751,6 +751,9 @@ func TestMountStateRecoveryRecordsCurrentMountService(t *testing.T) {
 	default:
 		t.Error("recovery did not stop the dead mount through its mount service")
 	}
+	if state := readMountState(t, stateDir); state.MountEndpoint != newEndpoint {
+		t.Errorf("recovery recorded the mount for %q, want %q", state.MountEndpoint, newEndpoint)
+	}
 
 	restarted = restartNodeServer(t, stateDir, newEndpoint, stage, &fakeMounter{})
 	if _, err := restarted.NodeUnstageVolume(context.Background(), &csi.NodeUnstageVolumeRequest{

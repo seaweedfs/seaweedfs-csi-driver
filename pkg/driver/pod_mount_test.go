@@ -258,7 +258,12 @@ func TestPodMountHasItsOwnSocketAndCacheDir(t *testing.T) {
 	if _, err := ns.NodePublishVolume(context.Background(), publishRequest(stage, target+"/")); err != nil {
 		t.Fatalf("publish: %v", err)
 	}
-	req := <-mountRequests
+	var req mountmanager.MountRequest
+	select {
+	case req = <-mountRequests:
+	default:
+		t.Fatal("publish sent no mount request to the mount service")
+	}
 	if req.VolumeID != stagedVolumeID || req.TargetPath != target {
 		t.Fatalf("asked for a mount of %q at %q, want %q at %q", req.VolumeID, req.TargetPath, stagedVolumeID, target)
 	}
