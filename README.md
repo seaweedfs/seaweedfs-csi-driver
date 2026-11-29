@@ -151,6 +151,38 @@ teardown. Startup skips records with neither a staging mount nor a publish
 bind left, and ignores temporary files left by interrupted writes. It leaves
 these files on disk.
 
+## Run a new mount service next to the old one
+
+Replacing a mount service pod stops every weed mount on its node. A new mount
+service build can reach a node without that, if it runs next to the old one
+until the old one has drained. The chart deploys a single mount service
+DaemonSet, so for now the second one has to be created outside of it.
+
+  1. Run the new mount service as a second DaemonSet with an `--endpoint` of
+     its own: another socket in the directory of the old one, where the node
+     plugin reaches both and finds the local sockets of all weed mounts. The
+     new service has to be newer than v1.4.40: an older one cannot be asked
+     which mounts are its own, and the node plugin then keeps using the
+     staging mounts of the old service.
+  2. Restart the node plugin with the new endpoint as `--mountEndpoint`, and
+     with `--mountStateDir` if it is not set yet. The weed mounts keep
+     running; they belong to the mount services.
+  3. When the pods that were started before the switch have ended, delete the
+     old DaemonSet.
+
+From step 2 on, the new service makes the new mounts. A pod that starts while
+other pods still use a staging mount of the old service gets a weed mount of
+its own, with its own cache. Once no pod uses that staging mount, the node
+plugin stops it through the old service and stages the volume again through
+the new one, and later pods share that mount as usual.
+
+The node plugin replaces a staging mount this way only if the mount state
+names the mount service that made it. A staging mount from before that was
+recorded stays until the volume is unstaged or the old DaemonSet is deleted;
+the health monitor then stages the volume again through the new service.
+Until then every new pod of that volume runs a weed mount of its own, which
+takes more memory and cache space on a node where many pods use the volume.
+
 # Testing
 
 1. Create a persistent volume claim for 5GiB with name `seaweedfs-csi-pvc` and storage class `seaweedfs-storage`. The requested size is applied as a quota to the SeaweedFS collection used by the mount.
