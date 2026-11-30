@@ -3,12 +3,14 @@
 package driver
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -294,34 +296,6 @@ func TestIntegrationFindContainerPIDsForPod(t *testing.T) {
 	}
 }
 
-// TestIntegrationGetMountDevice verifies that getMountDevice can read
-// the device of a real mount (e.g., the root filesystem or /tmp).
-func TestIntegrationGetMountDevice(t *testing.T) {
-	skipIfNotRoot(t)
-
-	// Create a tmpfs mount to have a known target.
-	mnt := filepath.Join(t.TempDir(), "mnt")
-	os.MkdirAll(mnt, 0755)
-	if err := unix.Mount("tmpfs", mnt, "tmpfs", 0, "size=1m"); err != nil {
-		t.Fatalf("mount tmpfs: %v", err)
-	}
-	defer unix.Unmount(mnt, unix.MNT_DETACH)
-
-	dev, err := getMountDevice(mnt)
-	if err != nil {
-		t.Fatalf("getMountDevice(%s): %v", mnt, err)
-	}
-	if dev == "" {
-		t.Fatal("getMountDevice returned empty device")
-	}
-	// Device should be in "major:minor" format.
-	parts := strings.Split(dev, ":")
-	if len(parts) != 2 {
-		t.Errorf("expected device format 'major:minor', got %q", dev)
-	}
-	t.Logf("tmpfs device: %s", dev)
-}
-
 // TestIntegrationRemountInContainersNoOp verifies that
 // remountInContainers is a safe no-op when there are no matching
 // containers (the common case in unit test / CI environments).
@@ -337,14 +311,187 @@ func TestIntegrationRemountInContainersNoOp(t *testing.T) {
 	)
 }
 
-// TestIntegrationRemountStaleFuseInContainersNoOp verifies the
-// scan-based variant is also a safe no-op.
-func TestIntegrationRemountStaleFuseInContainersNoOp(t *testing.T) {
-	skipIfNotRoot(t)
+// fuseWithoutDaemon mounts a FUSE filesystem at target whose daemon never
+// answers. Until abort is called the mount hangs like one whose daemon is
+// stuck; after that every request fails like one whose daemon is dead. It
+// returns the mount's device.
+func fuseWithoutDaemon(t *testing.T, target string) (device string, abort func()) {
+	t.Helper()
+	fd, err := unix.Open("/dev/fuse", unix.O_RDWR|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Skipf("open /dev/fuse: %v", err)
+	}
+	options := fmt.Sprintf("fd=%d,rootmode=40000,user_id=0,group_id=0,allow_other", fd)
+	if err := unix.Mount("swk-it", target, "fuse.swkit", unix.MS_NOSUID|unix.MS_NODEV, options); err != nil {
+		unix.Close(fd)
+		t.Fatalf("mount FUSE at %s: %v", target, err)
+	}
+	device = mountDevices(t, os.Getpid())[target]
+	_, minor, _ := strings.Cut(device, ":")
+	var once sync.Once
+	abort = func() {
+		once.Do(func() {
+			if err := os.WriteFile("/sys/fs/fuse/connections/"+minor+"/abort", []byte("1"), 0); err != nil {
+				t.Errorf("abort the FUSE connection of %s: %v", target, err)
+			}
+			unix.Close(fd)
+		})
+	}
+	t.Cleanup(func() {
+		abort()
+		unix.Unmount(target, unix.MNT_DETACH)
+	})
+	return device, abort
+}
 
-	remountStaleFuseInContainers(
-		"/var/lib/kubelet/pods/fake-uid/volumes/kubernetes.io~csi/pv/mount",
-		"/tmp/nonexistent-staging",
-		false,
-	)
+// mountDevices maps each mount point in the mount namespace of pid to the
+// device of the topmost mount there.
+func mountDevices(t *testing.T, pid int) map[string]string {
+	t.Helper()
+	entries, err := parseMountInfo(pid)
+	if err != nil {
+		t.Fatalf("mountinfo of %d: %v", pid, err)
+	}
+	devices := make(map[string]string)
+	for _, entry := range entries {
+		devices[entry.mountpoint] = entry.device
+	}
+	return devices
+}
+
+// containerBindsEnv makes the test binary act as the process of a
+// container (see TestIntegrationContainerProcess).
+const containerBindsEnv = "SWK_IT_CONTAINER_BINDS"
+
+// TestIntegrationContainerProcess is the process of the container that
+// startContainer starts. In the private mount namespace that unshare gives
+// it, it bind-mounts each source:target pair of containerBindsEnv, like a
+// container runtime mounts a pod's volumes, and waits to be killed.
+func TestIntegrationContainerProcess(t *testing.T) {
+	binds := os.Getenv(containerBindsEnv)
+	if binds == "" {
+		t.Skip("only runs as the container process of another test")
+	}
+	for _, pair := range strings.Split(binds, ",") {
+		source, target, _ := strings.Cut(pair, ":")
+		if err := unix.Mount(source, target, "", unix.MS_BIND, ""); err != nil {
+			t.Fatalf("bind %s to %s: %v", source, target, err)
+		}
+	}
+	if err := os.WriteFile(os.Getenv(containerBindsEnv+"_READY"), nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(time.Minute)
+}
+
+// startContainer starts a process in a mount namespace of its own and in a
+// cgroup named after podUID, as a container of that pod runs, with each
+// source of binds bound at its target. It returns the process ID.
+func startContainer(t *testing.T, podUID string, binds [][2]string) int {
+	t.Helper()
+	cgroup := filepath.Join("/sys/fs/cgroup", "swk-it-"+podUID)
+	if err := os.Mkdir(cgroup, 0755); err != nil {
+		t.Skipf("create cgroup %s: %v", cgroup, err)
+	}
+	t.Cleanup(func() { os.Remove(cgroup) })
+	ready := filepath.Join(t.TempDir(), "ready")
+	var pairs []string
+	for _, bind := range binds {
+		pairs = append(pairs, bind[0]+":"+bind[1])
+	}
+	cmd := exec.Command("unshare", "--mount", "--propagation", "private",
+		os.Args[0], "-test.run=^TestIntegrationContainerProcess$")
+	cmd.Env = append(os.Environ(), containerBindsEnv+"="+strings.Join(pairs, ","), containerBindsEnv+"_READY="+ready)
+	cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
+	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start the container process: %v", err)
+	}
+	t.Cleanup(func() {
+		cmd.Process.Kill()
+		cmd.Wait()
+	})
+	if err := os.WriteFile(filepath.Join(cgroup, "cgroup.procs"), []byte(strconv.Itoa(cmd.Process.Pid)), 0); err != nil {
+		t.Fatalf("move the container process to %s: %v", cgroup, err)
+	}
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		if _, err := os.Stat(ready); err == nil {
+			return cmd.Process.Pid
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the container process did not bind its mounts")
+		}
+	}
+}
+
+// TestIntegrationRemountInContainersReplacesOnlyItsDeadMount gives a
+// container of a pod three FUSE mounts of different volumes: a and b die,
+// c hangs. After a gets a new mount on the node, remountInContainers for
+// the device of a replaces a's mount in the container. b is dead as well
+// but has another device and keeps its mount. c has the device asked for,
+// as a mount made after the kernel gave the device of a dead mount out
+// again has, but is not dead, and keeps its mount too.
+func TestIntegrationRemountInContainersReplacesOnlyItsDeadMount(t *testing.T) {
+	skipIfNotRoot(t)
+	originalTimeout := statfsProbeTimeout
+	statfsProbeTimeout = 500 * time.Millisecond
+	t.Cleanup(func() { statfsProbeTimeout = originalTimeout })
+
+	root := t.TempDir()
+	dir := func(name string) string {
+		path := filepath.Join(root, name)
+		if err := os.MkdirAll(path, 0755); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	hostA, hostB, hostC := dir("host-a"), dir("host-b"), dir("host-c")
+	ctrA, ctrB, ctrC := dir("ctr-a"), dir("ctr-b"), dir("ctr-c")
+	newA := dir("new-a")
+	if err := os.WriteFile(filepath.Join(newA, "marker"), []byte("new mount of a"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	devA, abortA := fuseWithoutDaemon(t, hostA)
+	devB, abortB := fuseWithoutDaemon(t, hostB)
+	devC, _ := fuseWithoutDaemon(t, hostC)
+
+	podUID := fmt.Sprintf("5eed0000-0000-4000-8000-%012d", os.Getpid())
+	pid := startContainer(t, podUID, [][2]string{{hostA, ctrA}, {hostB, ctrB}, {hostC, ctrC}})
+	if devices := mountDevices(t, pid); devices[ctrA] != devA || devices[ctrB] != devB || devices[ctrC] != devC {
+		t.Fatalf("the container has devices %s, %s, %s, want %s, %s, %s", devices[ctrA], devices[ctrB], devices[ctrC], devA, devB, devC)
+	}
+
+	// a and b die. Their mount services detach them on the node, and a
+	// gets a new mount there.
+	abortA()
+	abortB()
+	for _, host := range []string{hostA, hostB} {
+		if err := unix.Unmount(host, unix.MNT_DETACH); err != nil {
+			t.Fatalf("detach %s: %v", host, err)
+		}
+	}
+	if err := unix.Mount(newA, hostA, "", unix.MS_BIND, ""); err != nil {
+		t.Fatalf("mount a again: %v", err)
+	}
+	t.Cleanup(func() { unix.Unmount(hostA, unix.MNT_DETACH) })
+	publishPath := func(volume string) string {
+		return filepath.Join(root, "pods", podUID, "volumes", "kubernetes.io~csi", volume, "mount")
+	}
+
+	remountInContainers(publishPath("a"), hostA, devA, false)
+	if got, err := os.ReadFile(fmt.Sprintf("/proc/%d/root%s/marker", pid, ctrA)); err != nil || string(got) != "new mount of a" {
+		t.Errorf("a in the container shows %q (%v), want the new mount", got, err)
+	}
+	if device := mountDevices(t, pid)[ctrB]; device != devB {
+		t.Errorf("b in the container has device %s, want %s: the dead mount of another volume was replaced", device, devB)
+	}
+	var stat unix.Statfs_t
+	if err := unix.Statfs(fmt.Sprintf("/proc/%d/root%s", pid, ctrB), &stat); !errors.Is(err, syscall.ENOTCONN) {
+		t.Errorf("statfs of b in the container = %v, want ENOTCONN", err)
+	}
+
+	remountInContainers(publishPath("c"), hostA, devC, false)
+	if device := mountDevices(t, pid)[ctrC]; device != devC {
+		t.Errorf("c in the container has device %s, want %s: a mount that is not dead was replaced", device, devC)
+	}
 }

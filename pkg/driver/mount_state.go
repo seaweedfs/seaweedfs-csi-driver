@@ -196,6 +196,7 @@ func (ns *NodeServer) restoreMountState(listMounts func() (map[string]string, er
 				unmounter:     unmounter,
 				mountEndpoint: mountEndpoint,
 				localSocket:   GetLocalSocket(ns.Driver.volumeSocketDir, podMountName(state.VolumeID, target)),
+				device:        mounts[target],
 				quotaFailed:   quotaFailed[target],
 			})
 		}

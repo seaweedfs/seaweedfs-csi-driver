@@ -257,6 +257,16 @@ func (ns *NodeServer) retryPublishPaths(volumeID string) {
 				glog.Errorf("health monitor: refusing to stop the mount of volume %s at %s — the probe proves no dead daemon: %v", volumeID, path, err)
 				return true
 			}
+		}
+		// The pod's containers keep the mount they were given, and only its
+		// device tells it apart there from the mounts of other volumes,
+		// which may be dead as well. It is recorded before the path is
+		// cleaned up and kept until the containers get the new mount.
+		oldDevice := ns.containerDevice(vol, path, pm)
+		if oldDevice != "" {
+			vol.deadMountDevices.Store(path, oldDevice)
+		}
+		if own {
 			if err := ns.unmountForPod(volumeID, path, pm.(*podMount)); err != nil {
 				glog.Errorf("health monitor: failed to stop the dead mount at publish path %s: %v", path, err)
 				return true
@@ -285,7 +295,8 @@ func (ns *NodeServer) retryPublishPaths(volumeID string) {
 		glog.Infof("health monitor: successfully re-bound publish path %s for volume %s", path, volumeID)
 		republished = true
 
-		remountStaleFuseInContainers(path, source, readOnly)
+		replaceDeadContainerMounts(path, source, oldDevice, readOnly)
+		vol.deadMountDevices.Delete(path)
 		return true
 	})
 	// A path can have changed between a bind and a mount of its own.
@@ -294,6 +305,38 @@ func (ns *NodeServer) retryPublishPaths(volumeID string) {
 			glog.Warningf("mount state: could not record the publish paths of volume %s: %v", volumeID, err)
 		}
 	}
+}
+
+// remountInContainersFn replaces the dead mount of a device in the
+// containers of a pod. Overridable in tests.
+var remountInContainersFn = remountInContainers
+
+// containerDevice returns the device of the mount that the containers of
+// the pod at path were given: the dead mount recorded for a repair of the
+// path that has not finished, else the mount at path if there still is
+// one, else the pod's own mount as it was made. It returns "" if none of
+// them is known.
+func (ns *NodeServer) containerDevice(vol *Volume, path string, pm any) string {
+	if device, ok := vol.deadMountDevices.Load(path); ok {
+		return device.(string)
+	}
+	if device := ns.fuseMountDevice(path); device != "" {
+		return device
+	}
+	if pm != nil {
+		return pm.(*podMount).device
+	}
+	return ""
+}
+
+// replaceDeadContainerMounts gives the containers of the pod at path, which
+// may still show the dead mount of oldDevice, the mount at source instead.
+func replaceDeadContainerMounts(path, source, oldDevice string, readOnly bool) {
+	if oldDevice == "" {
+		glog.Warningf("health monitor: the device of the mount that the containers at %s were given is not known; if it is dead, they keep it until their pod restarts", path)
+		return
+	}
+	remountInContainersFn(path, source, oldDevice, readOnly)
 }
 
 func (ns *NodeServer) recoverVolume(volumeID string) {
@@ -322,12 +365,6 @@ func (ns *NodeServer) recoverVolume(volumeID string) {
 
 	stagingPath := vol.StagedPath
 
-	// Capture the old FUSE mount's device identifier before cleanup.
-	// After recovery the staging path will have a new device, so this
-	// is the only chance to learn which device the containers' stale
-	// bind mounts still reference.
-	oldDevice, _ := getMountDevice(stagingPath)
-
 	// Collect publish paths before recovery
 	type publishInfo struct {
 		path     string
@@ -342,17 +379,34 @@ func (ns *NodeServer) recoverVolume(volumeID string) {
 		return true
 	})
 
-	// If staging is already unmounted, derive the device from any
-	// publish bind — they target the same FUSE. Device-keyed remount
-	// avoids replacing a different volume's mount when a pod has
-	// multiple CSI volumes.
-	if oldDevice == "" {
-		for _, p := range publishes {
-			if d, err := getMountDevice(p.path); err == nil && d != "" {
-				oldDevice = d
-				break
-			}
+	// Capture the old FUSE mount's device identifier before cleanup.
+	// After recovery the staging path will have a new device, so this
+	// is the only chance to learn which device the containers' stale
+	// bind mounts still reference. If staging is already unmounted,
+	// derive the device from any publish bind — they target the same
+	// FUSE, except one that an earlier recovery could not bind again.
+	// Device-keyed remount avoids replacing a different volume's mount
+	// when a pod has multiple CSI volumes.
+	mounts, err := ns.listFuseMounts()
+	if err != nil {
+		glog.Warningf("health monitor: cannot list the mounts to find the device of the dead mount of volume %s: %v", volumeID, err)
+	}
+	oldDevice := mounts[stagingPath]
+	for _, p := range publishes {
+		if oldDevice != "" {
+			break
 		}
+		if _, pending := vol.deadMountDevices.Load(p.path); !pending {
+			oldDevice = mounts[p.path]
+		}
+	}
+	// The containers of a path that an earlier recovery could not bind
+	// again still show the mount that was dead then.
+	containerDevice := func(path string) string {
+		if device, ok := vol.deadMountDevices.Load(path); ok {
+			return device.(string)
+		}
+		return oldDevice
 	}
 
 	glog.Infof("health monitor: recovering volume %s (%d publish paths)", volumeID, len(publishes))
@@ -447,6 +501,13 @@ func (ns *NodeServer) recoverVolume(volumeID string) {
 
 	// Step 6: Replace the volume in the map
 	newVol.takePodMounts(vol)
+	// retryPublishPaths binds the failed paths later, and then needs the
+	// device that their containers still show.
+	for _, p := range failed {
+		if device := containerDevice(p.path); device != "" {
+			newVol.deadMountDevices.Store(p.path, device)
+		}
+	}
 	ns.volumes.Store(volumeID, newVol)
 	// The new mount belongs to the current mount service. Record that, so
 	// a restart does not look for it at the service of the old mount.
@@ -460,12 +521,17 @@ func (ns *NodeServer) recoverVolume(volumeID string) {
 	// same pod. Without oldDevice there is no safe identifier and no
 	// automatic retry: hasUnhealthyPublishPath only sees the (now
 	// healthy) host bind, so containers stay broken until pod restart.
-	if oldDevice == "" {
-		glog.Errorf("health monitor: container-side remount for volume %s could not run — no device captured for the old FUSE mount; affected pods will need to be restarted manually because hasUnhealthyPublishPath only sees the (now healthy) host bind", volumeID)
-	} else {
-		for _, p := range recovered {
-			remountInContainers(p.path, stagingPath, oldDevice, p.readOnly)
+	unknownDevice := false
+	for _, p := range recovered {
+		device := containerDevice(p.path)
+		if device == "" {
+			unknownDevice = true
+			continue
 		}
+		remountInContainersFn(p.path, stagingPath, device, p.readOnly)
+	}
+	if unknownDevice {
+		glog.Errorf("health monitor: container-side remount for volume %s could not run — no device captured for the old FUSE mount; affected pods will need to be restarted manually because hasUnhealthyPublishPath only sees the (now healthy) host bind", volumeID)
 	}
 
 	if len(failed) > 0 {

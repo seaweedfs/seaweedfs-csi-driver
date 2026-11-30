@@ -1,0 +1,258 @@
+//go:build linux
+
+package driver
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"maps"
+	"path/filepath"
+	"slices"
+	"syscall"
+	"testing"
+
+	"k8s.io/mount-utils"
+)
+
+// remountCall is one replacement of a dead mount in the containers of a pod.
+type remountCall struct {
+	path, source, device string
+	readOnly             bool
+}
+
+// recordRemounts makes the replacements of dead mounts in containers only
+// recorded, and returns the record.
+func recordRemounts(t *testing.T) *[]remountCall {
+	t.Helper()
+	var calls []remountCall
+	original := remountInContainersFn
+	remountInContainersFn = func(path, source, device string, readOnly bool) {
+		calls = append(calls, remountCall{path, source, device, readOnly})
+	}
+	t.Cleanup(func() { remountInContainersFn = original })
+	return &calls
+}
+
+// fakeFuseMounts lists the mounts in mounts the way the node plugin lists
+// FUSE mounts. Each mount made at a path gets a device of its own, numbered
+// from 0:31 in the order the mounts were made; a path in initial has the
+// device given there until something is mounted at it.
+func fakeFuseMounts(mounts *mount.FakeMounter, initial map[string]string) func() (map[string]string, error) {
+	return func() (map[string]string, error) {
+		devices := maps.Clone(initial)
+		next := 31
+		for _, action := range mounts.GetLog() {
+			if action.Action == mount.FakeActionMount {
+				devices[action.Target] = fmt.Sprintf("0:%d", next)
+				next++
+			}
+		}
+		points, err := mounts.List()
+		if err != nil {
+			return nil, err
+		}
+		listed := make(map[string]string)
+		for _, point := range points {
+			listed[point.Path] = devices[point.Path]
+		}
+		return listed, nil
+	}
+}
+
+// When a pod's own mount has died, the monitor gives the pod's containers
+// the new mount in place of the dead one, which it finds by the device the
+// containers were given. The mount service may have detached the dead
+// mount on the node already; then the device recorded when the mount was
+// made is used. Without either no container mount is replaced, as one of
+// another volume could be.
+func TestMonitorReplacesDeadPodMountByItsDevice(t *testing.T) {
+	for name, tc := range map[string]struct {
+		attached   bool // the dead mount is still attached on the node
+		unlisted   bool // the mounts could not be listed when the pod's mount was made
+		wantDevice string
+	}{
+		"dead mount detached":                      {wantDevice: "0:31"},
+		"dead mount attached":                      {attached: true, wantDevice: "0:31"},
+		"dead mount attached, device not recorded": {attached: true, unlisted: true, wantDevice: "0:31"},
+		"dead mount detached, device not recorded": {unlisted: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			stage, stateDir, mounts := stagedThrough(t, "unix:///tmp/old-mount-service.sock")
+			mounter := &fakeMounter{}
+			ns := restartNodeServer(t, stateDir, currentEndpoint, stage, mounter)
+			ns.mountedFn = func(string, string) (bool, error) { return false, nil }
+			listMounts := fakeFuseMounts(mounts, map[string]string{stage: "0:12"})
+			listable := !tc.unlisted
+			ns.fuseMountsFn = func() (map[string]string, error) {
+				if !listable {
+					return nil, errors.New("no mount table")
+				}
+				return listMounts()
+			}
+			target := filepath.Join(t.TempDir(), "target")
+			request := publishRequest(stage, target)
+			request.Readonly = true
+			if _, err := ns.NodePublishVolume(ctx, request); err != nil {
+				t.Fatalf("publish: %v", err)
+			}
+			listable = true
+			calls := recordRemounts(t)
+
+			// The pod's weed mount dies, and its mount service may have
+			// detached it.
+			if !tc.attached {
+				if err := mounts.Unmount(target); err != nil {
+					t.Fatal(err)
+				}
+			}
+			origMountPoint, origStatfs := isLikelyNotMountPointFn, statfsFn
+			isLikelyNotMountPointFn = func(string) (bool, error) { return !tc.attached, nil }
+			statfsFn = func(string) error { return syscall.ENOTCONN }
+			t.Cleanup(func() { isLikelyNotMountPointFn, statfsFn = origMountPoint, origStatfs })
+			ns.isHealthyFn = func(path string) bool { return path != target }
+			ns.retryPublishPaths(stagedVolumeID)
+
+			if !slices.Equal(mounter.podMounts, []string{target, target}) || !slices.Equal(mounter.podUnmounts, []string{target}) {
+				t.Fatalf("mounted for the pod at %v and stopped %v, want the dead mount replaced", mounter.podMounts, mounter.podUnmounts)
+			}
+			var want []remountCall
+			if tc.wantDevice != "" {
+				want = []remountCall{{path: target, source: target, device: tc.wantDevice, readOnly: true}}
+			}
+			if !slices.Equal(*calls, want) {
+				t.Errorf("replaced in the containers %+v, want %+v", *calls, want)
+			}
+			tracked, _ := ns.volumes.Load(stagedVolumeID)
+			vol := tracked.(*Volume)
+			if pm, own := vol.podMounts.Load(target); !own || pm.(*podMount).device != "0:32" {
+				t.Errorf("the new mount is tracked as the pod's own: %v, want it with device 0:32", own)
+			}
+			if device, pending := vol.deadMountDevices.Load(target); pending {
+				t.Errorf("device %v of the dead mount is still recorded after the containers got the new one", device)
+			}
+		})
+	}
+}
+
+// A repair that stops a dead pod mount but cannot mount it again keeps the
+// device of the dead mount, which the mount table no longer lists, for the
+// next attempt.
+func TestMonitorKeepsDeadPodMountDeviceUntilRepaired(t *testing.T) {
+	ctx := context.Background()
+	stage, stateDir, mounts := stagedThrough(t, "unix:///tmp/old-mount-service.sock")
+	mounter := &fakeMounter{}
+	ns := restartNodeServer(t, stateDir, currentEndpoint, stage, mounter)
+	ns.mountedFn = func(string, string) (bool, error) { return false, nil }
+	ns.fuseMountsFn = fakeFuseMounts(mounts, map[string]string{stage: "0:12"})
+	target := filepath.Join(t.TempDir(), "target")
+	if _, err := ns.NodePublishVolume(ctx, publishRequest(stage, target)); err != nil {
+		t.Fatalf("publish: %v", err)
+	}
+	calls := recordRemounts(t)
+
+	origMountPoint, origStatfs := isLikelyNotMountPointFn, statfsFn
+	isLikelyNotMountPointFn = func(string) (bool, error) { return false, nil }
+	statfsFn = func(string) error { return syscall.ENOTCONN }
+	t.Cleanup(func() { isLikelyNotMountPointFn, statfsFn = origMountPoint, origStatfs })
+	ns.isHealthyFn = func(path string) bool { return path != target }
+	mounter.mountErr = errors.New("the mount service is busy")
+	ns.retryPublishPaths(stagedVolumeID)
+	if len(*calls) != 0 {
+		t.Fatalf("replaced in the containers %+v without a new mount", *calls)
+	}
+
+	mounter.mountErr = nil
+	isLikelyNotMountPointFn = func(string) (bool, error) { return true, nil }
+	ns.retryPublishPaths(stagedVolumeID)
+	if want := []remountCall{{path: target, source: target, device: "0:31"}}; !slices.Equal(*calls, want) {
+		t.Errorf("replaced in the containers %+v, want %+v", *calls, want)
+	}
+}
+
+// A restarted node plugin knows the device of each pod mount it restores.
+func TestMountStateRestoresPodMountDevice(t *testing.T) {
+	ctx := context.Background()
+	stage, stateDir, _ := stagedThrough(t, "unix:///tmp/old-mount-service.sock")
+	ns := restartNodeServer(t, stateDir, currentEndpoint, stage, &fakeMounter{})
+	ns.mountedFn = func(string, string) (bool, error) { return false, nil }
+	target := filepath.Join(t.TempDir(), "target")
+	if _, err := ns.NodePublishVolume(ctx, publishRequest(stage, target)); err != nil {
+		t.Fatalf("publish: %v", err)
+	}
+
+	restarted := newTestNodeServer(t, &fakeMounter{})
+	restarted.Driver.MountStateDir = stateDir
+	restarted.Driver.mountEndpoint = currentEndpoint
+	restarted.Driver.volumeSocketDir = t.TempDir()
+	if err := restarted.restoreMountState(func() (map[string]string, error) {
+		return map[string]string{stage: "0:12", target: "0:31"}, nil
+	}); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	tracked, ok := restarted.volumes.Load(stagedVolumeID)
+	if !ok {
+		t.Fatal("lost the staged volume across restart")
+	}
+	if pm, own := tracked.(*Volume).podMounts.Load(target); !own || pm.(*podMount).device != "0:31" {
+		t.Errorf("restored the pod mount: %v, want it with device 0:31", own)
+	}
+}
+
+// The containers of a pod that recovery could not bind again keep the dead
+// staging mount. Recovery records its device, and whoever binds the pod
+// later, the monitor or another recovery, replaces that mount in the
+// containers by it, not by the device of a newer dead mount.
+func TestRecoveryRecordsDeviceOfPodItCouldNotBind(t *testing.T) {
+	for _, later := range []string{"monitor", "recovery"} {
+		t.Run(later, func(t *testing.T) {
+			ctx := context.Background()
+			endpoint, _ := startFakeMountService(t)
+			stage, stateDir, _ := stagedThrough(t, endpoint)
+			bound := filepath.Join(t.TempDir(), "bound")
+			original := restartNodeServer(t, stateDir, endpoint, stage, &fakeMounter{})
+			if _, err := original.NodePublishVolume(ctx, publishRequest(stage, bound)); err != nil {
+				t.Fatalf("publish: %v", err)
+			}
+			ns := restartNodeServer(t, stateDir, endpoint, stage, &fakeMounter{}, bound)
+			calls := recordRemounts(t)
+			fuseMounts := map[string]string{stage: "0:12", bound: "0:12"}
+			ns.fuseMountsFn = func() (map[string]string, error) { return maps.Clone(fuseMounts), nil }
+			bindFails := true
+			ns.bindMountFn = func(string, string, bool) error {
+				if bindFails {
+					return errors.New("bind failed")
+				}
+				return nil
+			}
+
+			// The staging mount dies. Recovery stages the volume again,
+			// but cannot bind the pod.
+			ns.isHealthyFn = func(path string) bool { return path != stage }
+			ns.recoverVolume(stagedVolumeID)
+			tracked, _ := ns.volumes.Load(stagedVolumeID)
+			if device, _ := tracked.(*Volume).deadMountDevices.Load(bound); device != "0:12" || len(*calls) != 0 {
+				t.Fatalf("recovery recorded device %v for the pod it could not bind and replaced %+v in containers, want 0:12 and nothing", device, *calls)
+			}
+
+			bindFails = false
+			if later == "monitor" {
+				fuseMounts = map[string]string{stage: "0:57"}
+				ns.isHealthyFn = func(path string) bool { return path != bound }
+				ns.retryPublishPaths(stagedVolumeID)
+			} else {
+				// The new staging mount dies as well.
+				fuseMounts = map[string]string{stage: "0:57"}
+				ns.recoverVolume(stagedVolumeID)
+			}
+			if want := []remountCall{{path: bound, source: stage, device: "0:12"}}; !slices.Equal(*calls, want) {
+				t.Errorf("replaced in the containers %+v, want %+v", *calls, want)
+			}
+			tracked, _ = ns.volumes.Load(stagedVolumeID)
+			if device, pending := tracked.(*Volume).deadMountDevices.Load(bound); pending {
+				t.Errorf("device %v is still recorded after the pod was bound again", device)
+			}
+		})
+	}
+}

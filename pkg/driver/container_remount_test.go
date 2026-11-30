@@ -203,18 +203,6 @@ func TestIsFuseFS(t *testing.T) {
 	}
 }
 
-func TestIsStaleMount(t *testing.T) {
-	// nil error is not stale
-	if isStaleMount(nil) {
-		t.Error("nil error should not be stale")
-	}
-
-	// os.ErrNotExist is not stale (mount point doesn't exist at all)
-	if isStaleMount(os.ErrNotExist) {
-		t.Error("ErrNotExist should not be stale")
-	}
-}
-
 func TestFindContainerMountsByDevice(t *testing.T) {
 	// This test uses our own PID's mountinfo. We look for a device
 	// that we know exists (root mount) and one that doesn't.
