@@ -44,6 +44,14 @@ func NewClient(endpoint string) (*Client, error) {
 	}, nil
 }
 
+// CloseIdleConnections closes the connections that the client keeps open
+// between requests. A client that is dropped after a request has to call
+// it: the mount service does not close idle connections, so they would
+// stay open for as long as it runs.
+func (c *Client) CloseIdleConnections() {
+	c.httpClient.CloseIdleConnections()
+}
+
 // Mount mounts a volume using the mount service.
 func (c *Client) Mount(req *MountRequest) (*MountResponse, error) {
 	var resp MountResponse

@@ -11,7 +11,9 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/seaweedfs/seaweedfs-csi-driver/pkg/mountmanager"
@@ -166,5 +168,54 @@ func TestUnstageStopsUntrackedMountBeforeCleanup(t *testing.T) {
 				t.Errorf("detached the staging mount %d times, want %d", unmounts, wantUnmounts)
 			}
 		})
+	}
+}
+
+// The clients that an untracked unstage makes for the mount services are
+// dropped after their request, and leave no connection open.
+func TestUnstageUntrackedClosesItsConnections(t *testing.T) {
+	stage := filepath.Join(t.TempDir(), "globalmount")
+	if err := os.MkdirAll(stage, 0750); err != nil {
+		t.Fatal(err)
+	}
+	originalMountutil := mountutil
+	mountutil = mount.NewFakeMounter([]mount.MountPoint{{Path: stage}})
+	t.Cleanup(func() { mountutil = originalMountutil })
+
+	var open atomic.Int32
+	serve := func() string {
+		socket := filepath.Join(t.TempDir(), "mount.sock")
+		listener, err := net.Listen("unix", socket)
+		if err != nil {
+			t.Fatal(err)
+		}
+		server := &http.Server{
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "{}") }),
+			ConnState: func(_ net.Conn, state http.ConnState) {
+				switch state {
+				case http.StateNew:
+					open.Add(1)
+				case http.StateClosed, http.StateHijacked:
+					open.Add(-1)
+				}
+			},
+		}
+		t.Cleanup(func() { server.Close() })
+		go server.Serve(listener)
+		return "unix://" + socket
+	}
+	ns := newTestNodeServer(t, &fakeMounter{})
+	ns.Driver.mountEndpoint, ns.Driver.PreviousMountEndpoint = serve(), serve()
+	ns.Driver.CacheDir, ns.Driver.volumeSocketDir = t.TempDir(), t.TempDir()
+
+	if _, err := ns.NodeUnstageVolume(context.Background(), &csi.NodeUnstageVolumeRequest{
+		VolumeId: stagedVolumeID, StagingTargetPath: stage,
+	}); err != nil {
+		t.Fatalf("unstage: %v", err)
+	}
+	for deadline := time.Now().Add(2 * time.Second); open.Load() != 0; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d connection(s) to the mount services are still open after unstage", open.Load())
+		}
 	}
 }
