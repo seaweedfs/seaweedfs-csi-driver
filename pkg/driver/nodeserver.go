@@ -824,6 +824,9 @@ func (ns *NodeServer) NodeUnstageVolume(ctx context.Context, req *csi.NodeUnstag
 	if !ok {
 		glog.Warningf("volume %s hasn't been staged", volumeID)
 
+		if err := ns.stopUntrackedMount(volumeID, stagingTargetPath); err != nil {
+			return nil, status.Error(codes.Internal, err.Error())
+		}
 		if err := mount.CleanupMountPoint(stagingTargetPath, mountutil, true); err != nil {
 			return nil, status.Errorf(codes.Internal, "cleaning up staging path %s for volume %s: %v", stagingTargetPath, volumeID, err)
 		}
@@ -854,6 +857,36 @@ func (ns *NodeServer) NodeUnstageVolume(ctx context.Context, req *csi.NodeUnstag
 	glog.Infof("volume %s successfully unstaged from %s", volumeID, stagingTargetPath)
 
 	return &csi.NodeUnstageVolumeResponse{}, nil
+}
+
+// stopUntrackedMount asks every mount service that may run a weed mount
+// process for the volume at target to stop it: the current one and the
+// previous one if the operator has named it. The node plugin does not track
+// the volume, so it cannot know which, if any, does. A service that runs
+// such a process stops it and answers once the process has exited and the
+// target is unmounted; the others answer at once. The caller cleans up the
+// target only after that: a service unmounts the target of its weed mount
+// process after the process has exited, and an unmount that came after the
+// cleanup would detach a mount staged there in the meantime. A service that
+// predates the target in the request stops the volume's mount, the only one
+// it can hold. A service that does not listen runs no weed mount process:
+// they end with it.
+func (ns *NodeServer) stopUntrackedMount(volumeID, target string) error {
+	endpoints := []string{ns.Driver.mountEndpoint}
+	if previous := ns.Driver.PreviousMountEndpoint; previous != "" && previous != ns.Driver.mountEndpoint {
+		endpoints = append(endpoints, previous)
+	}
+	for _, endpoint := range endpoints {
+		client, err := mountmanager.NewClient(endpoint)
+		if err != nil {
+			return fmt.Errorf("creating the client of the mount service at %s: %w", endpoint, err)
+		}
+		_, err = client.Unmount(&mountmanager.UnmountRequest{VolumeID: volumeID, TargetPath: target})
+		if err != nil && !isNotListening(err) {
+			return fmt.Errorf("stopping the mount of volume %s at %s through the mount service at %s: %w", volumeID, target, endpoint, err)
+		}
+	}
+	return nil
 }
 
 func (ns *NodeServer) NodeExpandVolume(ctx context.Context, req *csi.NodeExpandVolumeRequest) (*csi.NodeExpandVolumeResponse, error) {
