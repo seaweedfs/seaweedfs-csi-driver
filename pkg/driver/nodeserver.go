@@ -882,6 +882,7 @@ func (ns *NodeServer) stopUntrackedMount(volumeID, target string) error {
 			return fmt.Errorf("creating the client of the mount service at %s: %w", endpoint, err)
 		}
 		_, err = client.Unmount(&mountmanager.UnmountRequest{VolumeID: volumeID, TargetPath: target})
+		client.CloseIdleConnections()
 		if err != nil && !isNotListening(err) {
 			return fmt.Errorf("stopping the mount of volume %s at %s through the mount service at %s: %w", volumeID, target, endpoint, err)
 		}
