@@ -1057,3 +1057,128 @@ func TestMountStateRestoresPodMountWithoutQuota(t *testing.T) {
 		})
 	}
 }
+
+// A staging mount that the mount state names no mount service for, and that
+// the current service does not hold, is taken to be the previous mount
+// service's if the operator has named one. It is then recorded as such,
+// stopped through that service and replaced once no pod uses it. A recorded
+// mount service is kept, and without a previous one the mount stays.
+func TestPreviousMountEndpointOwnsUnrecordedStaging(t *testing.T) {
+	for name, tc := range map[string]struct {
+		recorded     bool // the mount state names the service that staged
+		previous     string
+		heldCurrent  bool
+		askErr       error
+		wantPodMount bool
+		wantOwner    string // the service the first publish leaves recorded
+		wantRestage  bool
+	}{
+		"previous service named":        {previous: "previous", wantPodMount: true, wantOwner: "previous", wantRestage: true},
+		"no previous service named":     {wantPodMount: true},
+		"previous service is current":   {previous: "current", wantPodMount: true},
+		"current service holds it":      {previous: "previous", heldCurrent: true, wantOwner: "current"},
+		"current service cannot answer": {previous: "previous", askErr: errors.New("404 page not found")},
+		"another service is recorded":   {recorded: true, previous: "previous", wantPodMount: true, wantOwner: "staged", wantRestage: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			stagedEndpoint, stagedUnmounts := startFakeMountService(t)
+			previousEndpoint, previousUnmounts := startFakeMountService(t)
+			endpoints := map[string]string{"": "", "current": currentEndpoint, "previous": previousEndpoint, "staged": stagedEndpoint}
+			recordedEndpoint := ""
+			if tc.recorded {
+				recordedEndpoint = stagedEndpoint
+			}
+			stage, stateDir, _ := stagedThrough(t, recordedEndpoint)
+			dir := t.TempDir()
+			bound, own := filepath.Join(dir, "bound"), filepath.Join(dir, "own")
+			// A pod from before the switch. The old service cannot be asked
+			// about its mounts, so the record stays as it is.
+			original := restartNodeServer(t, stateDir, stagedEndpoint, stage, &fakeMounter{})
+			if _, err := original.NodePublishVolume(ctx, publishRequest(stage, bound)); err != nil {
+				t.Fatalf("publish before the switch: %v", err)
+			}
+
+			mounter := &fakeMounter{}
+			ns := restartNodeServer(t, stateDir, currentEndpoint, stage, mounter, bound)
+			ns.Driver.PreviousMountEndpoint = endpoints[tc.previous]
+			ns.mountedFn = func(string, string) (bool, error) { return tc.heldCurrent, tc.askErr }
+			fuseMounts := map[string]string{stage: "0:12", bound: "0:12"}
+			ns.fuseMountsFn = func() (map[string]string, error) { return fuseMounts, nil }
+
+			if _, err := ns.NodePublishVolume(ctx, publishRequest(stage, own)); err != nil {
+				t.Fatalf("publish after the switch: %v", err)
+			}
+			if podMount := len(mounter.podMounts) == 1; podMount != tc.wantPodMount {
+				t.Fatalf("mounted for the pod at %v, want a pod mount: %v", mounter.podMounts, tc.wantPodMount)
+			}
+			if got := readMountState(t, stateDir).MountEndpoint; got != endpoints[tc.wantOwner] {
+				t.Errorf("the staging mount is recorded for %q, want %q", got, endpoints[tc.wantOwner])
+			}
+			if !tc.wantPodMount {
+				return
+			}
+
+			// The last pod of the old staging mount leaves.
+			delete(fuseMounts, bound)
+			fuseMounts[own] = "0:13"
+			if _, err := ns.NodeUnpublishVolume(ctx, unpublishRequest(bound)); err != nil {
+				t.Fatalf("unpublish: %v", err)
+			}
+			wantStaged, wantPrevious, wantStagedService := 0, "", ""
+			if tc.wantRestage {
+				wantStaged = 1
+				if tc.recorded {
+					wantStagedService = stage
+				} else {
+					wantPrevious = stage
+				}
+			}
+			if mounter.mountCalls != wantStaged {
+				t.Errorf("staged through the current mount service %d times, want %d", mounter.mountCalls, wantStaged)
+			}
+			expectUnmount(t, previousUnmounts, wantPrevious)
+			expectUnmount(t, stagedUnmounts, wantStagedService)
+		})
+	}
+}
+
+// NodeUnstage of a staging mount without a recorded mount service finds out
+// which service has to stop the mount: the current one if it holds the
+// mount, else the previous one if the operator has named it.
+func TestUnstageFindsMountServiceOfUnrecordedStaging(t *testing.T) {
+	for name, tc := range map[string]struct {
+		previous    bool
+		heldCurrent bool
+		askErr      error
+		wantService string
+	}{
+		"previous service named":        {previous: true, wantService: "previous"},
+		"no previous service named":     {wantService: "current"},
+		"current service holds it":      {previous: true, heldCurrent: true, wantService: "current"},
+		"current service cannot answer": {previous: true, askErr: errors.New("404 page not found"), wantService: "current"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			current, currentUnmounts := startFakeMountService(t)
+			previous, previousUnmounts := startFakeMountService(t)
+			stage, stateDir, _ := stagedThrough(t, "")
+			ns := restartNodeServer(t, stateDir, current, stage, &fakeMounter{})
+			if tc.previous {
+				ns.Driver.PreviousMountEndpoint = previous
+			}
+			ns.mountedFn = func(string, string) (bool, error) { return tc.heldCurrent, tc.askErr }
+
+			if _, err := ns.NodeUnstageVolume(context.Background(), &csi.NodeUnstageVolumeRequest{
+				VolumeId: stagedVolumeID, StagingTargetPath: stage,
+			}); err != nil {
+				t.Fatalf("unstage: %v", err)
+			}
+			wantCurrent, wantPrevious := stage, ""
+			if tc.wantService == "previous" {
+				wantCurrent, wantPrevious = "", stage
+			}
+			expectUnmount(t, currentUnmounts, wantCurrent)
+			expectUnmount(t, previousUnmounts, wantPrevious)
+		})
+	}
+}

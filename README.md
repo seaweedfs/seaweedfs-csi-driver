@@ -165,7 +165,9 @@ DaemonSet, so for now the second one has to be created outside of it.
      which mounts are its own, and the node plugin then keeps using the
      staging mounts of the old service.
   2. Restart the node plugin with the new endpoint as `--mountEndpoint`, and
-     with `--mountStateDir` if it is not set yet. The weed mounts keep
+     with `--mountStateDir` if it is not set yet. If the node has staging
+     mounts from before the mount state recorded mount services, also name
+     the old endpoint as `--previousMountEndpoint`. The weed mounts keep
      running; they belong to the mount services.
   3. When the pods that were started before the switch have ended, delete the
      old DaemonSet.
@@ -179,12 +181,17 @@ new one, and later pods share that mount as usual. If the node plugin cannot
 list the mounts on the node or the old service does not answer, it keeps the
 old staging mount and tries again at the next publish or unpublish.
 
-The node plugin replaces a staging mount this way only if the mount state
-names the mount service that made it. A staging mount from before that was
-recorded stays until the volume is unstaged or the old DaemonSet is deleted;
-the health monitor then stages the volume again through the new service.
-Until then every new pod of that volume runs a weed mount of its own, which
-takes more memory and cache space on a node where many pods use the volume.
+The node plugin replaces a staging mount this way only if it knows the mount
+service that made it, because only that service can stop the mount and be
+waited for. The mount state names the service of the mounts it has recorded
+with a csi image newer than v1.4.40. For an older staging mount that the new
+service does not hold, `--previousMountEndpoint` names it: such a mount is
+taken to be that service's, so name only the service that the node plugin
+mounted through before. Without the option, such a mount stays until the
+volume is unstaged or the old DaemonSet is deleted; the health monitor then
+stages the volume again through the new service. Until then every new pod of
+that volume runs a weed mount of its own, which takes more memory and cache
+space on a node where many pods use the volume.
 
 # Testing
 

@@ -74,6 +74,9 @@ spec:
             {{- with .Values.node.mountStateDir }}
             - --mountStateDir={{ . }}
             {{- end }}
+            {{- with .Values.node.previousMountEndpoint }}
+            - --previousMountEndpoint={{ . }}
+            {{- end }}
             {{- with .Values.concurrentWriters }}
             - --concurrentWriters={{ . }}
             {{- end }}

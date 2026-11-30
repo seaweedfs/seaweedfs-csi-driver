@@ -65,6 +65,12 @@ type SeaweedFsDriver struct {
 	// MountStateDir holds node-local mount records across plugin restarts.
 	// Empty disables mount state persistence.
 	MountStateDir string
+
+	// PreviousMountEndpoint names the mount service that made the staging
+	// mounts for which the mount state names none: the one the node plugin
+	// mounted through before it recorded mount services. Empty means that
+	// those mounts have no known mount service.
+	PreviousMountEndpoint string
 }
 
 func NewSeaweedFsDriver(name, filer, nodeID, endpoint, mountEndpoint string, enableAttacher bool) *SeaweedFsDriver {
