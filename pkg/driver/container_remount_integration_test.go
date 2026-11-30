@@ -67,9 +67,6 @@ func TestIntegrationRemountViaSetns(t *testing.T) {
 			`mount --bind %s %s && echo $$ > %s && touch %s && sleep 60`,
 			originalDir, childMountpoint, pidFile, readyFile,
 		))
-	child.SysProcAttr = &syscall.SysProcAttr{
-		Pdeathsig: syscall.SIGKILL,
-	}
 	if err := child.Start(); err != nil {
 		t.Fatalf("start child: %v", err)
 	}
@@ -193,7 +190,6 @@ func TestIntegrationRemountViaSetnsSubPath(t *testing.T) {
 			`mount -t tmpfs none %s && echo $$ > %s && touch %s && sleep 60`,
 			childMountpoint, pidFile, readyFile,
 		))
-	child.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
 	if err := child.Start(); err != nil {
 		t.Fatalf("start child: %v", err)
 	}
@@ -257,7 +253,6 @@ func TestIntegrationRemountViaSetnsRestoresNamespaceOnFailure(t *testing.T) {
 		"sh", "-c", fmt.Sprintf(
 			`echo $$ > %s && touch %s && sleep 60`, pidFile, readyFile,
 		))
-	child.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
 	if err := child.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -432,7 +427,6 @@ func startContainer(t *testing.T, podUID string, binds [][2]string) int {
 		os.Args[0], "-test.run=^TestIntegrationContainerProcess$")
 	cmd.Env = append(os.Environ(), containerBindsEnv+"="+strings.Join(pairs, ","), containerBindsEnv+"_READY="+ready)
 	cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
-	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start the container process: %v", err)
 	}
