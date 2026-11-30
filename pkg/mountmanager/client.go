@@ -12,6 +12,10 @@ import (
 	"time"
 )
 
+// idleConnTimeout bounds the connections that a dropped client leaves
+// behind: the mount service keeps idle connections open.
+var idleConnTimeout = 90 * time.Second
+
 // Client talks to the mount service over a Unix domain socket.
 type Client struct {
 	httpClient *http.Client
@@ -33,6 +37,7 @@ func NewClient(endpoint string) (*Client, error) {
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			return dialer.DialContext(ctx, "unix", address)
 		},
+		IdleConnTimeout: idleConnTimeout,
 	}
 
 	return &Client{
@@ -45,9 +50,7 @@ func NewClient(endpoint string) (*Client, error) {
 }
 
 // CloseIdleConnections closes the connections that the client keeps open
-// between requests. A client that is dropped after a request has to call
-// it: the mount service does not close idle connections, so they would
-// stay open for as long as it runs.
+// between requests, for a client that is dropped after a request.
 func (c *Client) CloseIdleConnections() {
 	c.httpClient.CloseIdleConnections()
 }
