@@ -458,11 +458,7 @@ func (ns *NodeServer) stagingMountInUse(vol *Volume) bool {
 		return true
 	}
 
-	listMounts := ns.fuseMountsFn
-	if listMounts == nil {
-		listMounts = currentFuseMounts
-	}
-	mounts, err := listMounts()
+	mounts, err := ns.listFuseMounts()
 	if err != nil {
 		glog.Warningf("volume %s: cannot list the mounts that use %s: %v", vol.VolumeId, vol.StagedPath, err)
 		return true
@@ -477,6 +473,26 @@ func (ns *NodeServer) stagingMountInUse(vol *Volume) bool {
 		}
 	}
 	return false
+}
+
+// listFuseMounts lists the FUSE mounts that the node plugin sees, mount
+// point to device.
+func (ns *NodeServer) listFuseMounts() (map[string]string, error) {
+	if ns.fuseMountsFn != nil {
+		return ns.fuseMountsFn()
+	}
+	return currentFuseMounts()
+}
+
+// fuseMountDevice returns the device of the FUSE mount at path, or "" if
+// there is none or the mounts cannot be listed.
+func (ns *NodeServer) fuseMountDevice(path string) string {
+	mounts, err := ns.listFuseMounts()
+	if err != nil {
+		glog.Warningf("cannot list the mounts to find the one at %s: %v", path, err)
+		return ""
+	}
+	return mounts[path]
 }
 
 // restageVolume moves the staging mount of the volume to the current mount
@@ -537,6 +553,7 @@ func (ns *NodeServer) mountForPod(vol *Volume, targetPath string, readOnly bool)
 			unmounter:     unmounter,
 			mountEndpoint: ns.Driver.mountEndpoint,
 			localSocket:   GetLocalSocket(ns.Driver.volumeSocketDir, podMountName(vol.VolumeId, targetPath)),
+			device:        ns.fuseMountDevice(targetPath),
 		}
 	}
 	if hasCapacity {

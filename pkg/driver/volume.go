@@ -40,6 +40,12 @@ type Volume struct {
 	// podMounts holds the publish paths that are weed mounts of their own
 	// instead of binds of the staging mount: targetPath (string) -> *podMount
 	podMounts sync.Map
+	// deadMountDevices holds the publish paths whose repair has not
+	// finished, each with the device of the dead mount that the pod's
+	// containers still show: paths that recovery could not bind again, and
+	// pod mounts that the monitor stopped but could not mount again.
+	// targetPath (string) -> "major:minor"
+	deadMountDevices sync.Map
 	// stagingLost marks a volume restored while only its pod binds were
 	// mounted; it publishes again once recovery re-stages it.
 	stagingLost bool
@@ -62,6 +68,10 @@ type podMount struct {
 	mountEndpoint string
 	// unix socket used to manage the mount
 	localSocket string
+	// device is the "major:minor" of the mount, which the pod's containers
+	// are given. Once the mount is dead it tells it apart from the other
+	// mounts in the containers. It is empty if it could not be read.
+	device string
 	// quotaFailed marks a mount whose quota could not be set and that
 	// could not be stopped either; a repeated publish sets the quota again.
 	quotaFailed bool
@@ -194,6 +204,7 @@ func (vol *Volume) HasPublishPath(path string) bool {
 
 func (vol *Volume) RemovePublishPath(path string) {
 	vol.publishPaths.Delete(path)
+	vol.deadMountDevices.Delete(path)
 }
 
 func (vol *Volume) hasPodMounts() bool {

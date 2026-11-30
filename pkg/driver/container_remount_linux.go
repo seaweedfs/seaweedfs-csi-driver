@@ -2,7 +2,6 @@ package driver
 
 import (
 	"bufio"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -10,10 +9,10 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
-	"syscall"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"golang.org/x/sys/unix"
+	"k8s.io/mount-utils"
 )
 
 // remountInContainers fixes stale FUSE mounts inside pod containers after
@@ -34,6 +33,11 @@ import (
 // oldDevice is the "major:minor" string of the dead FUSE mount that was
 // at stagingPath before recovery. It is used to identify the
 // corresponding stale mount entry inside each container's mountinfo.
+// Other mounts in the container, of other volumes that may be dead as
+// well, are never touched. Neither is a mount with oldDevice that is not
+// dead: the kernel gives a device number out again once no mount of the
+// filesystem that had it is left, so such a mount was made later, maybe
+// for another volume.
 func remountInContainers(publishPath, stagingPath, oldDevice string, readOnly bool) {
 	podUID := extractPodUID(publishPath)
 	if podUID == "" {
@@ -58,6 +62,10 @@ func remountInContainers(publishPath, stagingPath, oldDevice string, readOnly bo
 		}
 
 		for _, m := range mounts {
+			if !containerMountDeadFn(pid, m.mountpoint) {
+				glog.Warningf("container remount: %s in container PID %d (pod %s) has device %s but is not dead; leaving it", m.mountpoint, pid, podUID, oldDevice)
+				continue
+			}
 			glog.Infof("container remount: fixing stale mount %s (subPath %q) in container PID %d (pod %s)", m.mountpoint, m.root, pid, podUID)
 			if err := remountViaSetns(pid, m.mountpoint, stagingPath, m.root, readOnly); err != nil {
 				glog.Warningf("container remount: failed to remount %s in PID %d: %v", m.mountpoint, pid, err)
@@ -68,70 +76,13 @@ func remountInContainers(publishPath, stagingPath, oldDevice string, readOnly bo
 	}
 }
 
-// remountStaleFuseInContainers is a scan-based variant used by
-// retryPublishPaths where the old device is unknown. It enters each
-// affected container, finds FUSE mounts that are stale (ENOTCONN)
-// AND whose device matches the staging path's current device, and
-// replaces them with a fresh bind from stagingPath.
-//
-// Only mounts with the same device as stagingPath are touched. This
-// prevents accidentally overwriting other SeaweedFS volumes mounted
-// in the same pod.
-func remountStaleFuseInContainers(publishPath, stagingPath string, readOnly bool) {
-	podUID := extractPodUID(publishPath)
-	if podUID == "" {
-		return
-	}
-
-	pids, err := findContainerPIDsForPod(podUID)
-	if err != nil || len(pids) == 0 {
-		return
-	}
-
-	// Get the device of the current (recovered) staging mount so we
-	// only touch container mounts that belong to this volume.
-	stagingDevice, err := getMountDevice(stagingPath)
-	if err != nil {
-		glog.V(4).Infof("container remount: cannot determine staging device for %s: %v", stagingPath, err)
-		return
-	}
-
-	for _, pid := range pids {
-		entries, err := parseMountInfo(pid)
-		if err != nil {
-			continue
-		}
-		for _, e := range entries {
-			if !isFuseFS(e.fstype) {
-				continue
-			}
-			// Only touch mounts whose device matches the recovered
-			// staging path. In retryPublishPaths the staging is alive,
-			// so in the normal case the container's mount (if healthy)
-			// already has the same device and isStaleMount returns
-			// false. If the staging was previously re-created with a
-			// new device (from a prior recoverVolume), the container
-			// mount has a different (dead) device.
-			if e.device == stagingDevice {
-				// Same device as the live staging -- container mount
-				// is already healthy.
-				continue
-			}
-			// Check accessibility via /proc/<pid>/root/<mountpoint>.
-			checkPath := fmt.Sprintf("/proc/%d/root%s", pid, e.mountpoint)
-			_, statErr := os.Stat(checkPath)
-			if !isStaleMount(statErr) {
-				continue
-			}
-
-			glog.Infof("container remount: fixing stale mount %s (subPath %q) in container PID %d (pod %s)", e.mountpoint, e.root, pid, podUID)
-			if err := remountViaSetns(pid, e.mountpoint, stagingPath, e.root, readOnly); err != nil {
-				glog.Warningf("container remount: failed to remount %s in PID %d: %v", e.mountpoint, pid, err)
-			} else {
-				glog.Infof("container remount: successfully remounted %s in PID %d", e.mountpoint, pid)
-			}
-		}
-	}
+// containerMountDeadFn reports whether the mount at mountpoint in the mount
+// namespace of the process pid is dead: statfs, which a FUSE mount always
+// passes to its daemon, fails with a corrupted-mount errno. A probe that
+// does not finish in time proves nothing. Overridable in tests.
+var containerMountDeadFn = func(pid int, mountpoint string) bool {
+	err, probed := probeStatfs(fmt.Sprintf("/proc/%d/root%s", pid, mountpoint))
+	return probed && mount.IsCorruptedMnt(err)
 }
 
 // extractPodUID extracts the pod UID from a CSI publish path.
@@ -298,28 +249,6 @@ func unescapeMountField(s string) string {
 
 func isOctalDigit(c byte) bool { return c >= '0' && c <= '7' }
 
-// getMountDevice returns the "major:minor" device string for a mount
-// at the given path by parsing /proc/self/mountinfo.
-func getMountDevice(mountPath string) (string, error) {
-	entries, err := parseMountInfo(os.Getpid())
-	if err != nil {
-		return "", fmt.Errorf("parse self mountinfo: %w", err)
-	}
-
-	// Find the most specific (longest) matching mountpoint, since there
-	// may be nested mounts.
-	var best mountInfoEntry
-	for _, e := range entries {
-		if e.mountpoint == mountPath && len(e.mountpoint) >= len(best.mountpoint) {
-			best = e
-		}
-	}
-	if best.device == "" {
-		return "", fmt.Errorf("no mount entry found for %s", mountPath)
-	}
-	return best.device, nil
-}
-
 // findContainerMountsByDevice finds all mounts inside a container's
 // mount namespace whose device matches oldDevice and whose fstype is
 // FUSE. A single PVC can appear at multiple mount points in the same
@@ -345,19 +274,6 @@ func findContainerMountsByDevice(pid int, oldDevice string) ([]mountInfoEntry, e
 // "fusectl" is excluded -- it is the FUSE control filesystem, not a user mount.
 func isFuseFS(fstype string) bool {
 	return strings.HasPrefix(fstype, "fuse") && fstype != "fusectl"
-}
-
-// isStaleMount returns true if the error indicates a dead FUSE mount
-// ("Transport endpoint is not connected" or similar).
-func isStaleMount(err error) bool {
-	if err == nil {
-		return false
-	}
-	var errno syscall.Errno
-	if errors.As(err, &errno) {
-		return errno == syscall.ENOTCONN || errno == syscall.EIO
-	}
-	return false
 }
 
 // remountViaSetns enters a container's mount namespace using setns(2),
