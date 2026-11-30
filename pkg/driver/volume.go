@@ -225,11 +225,16 @@ func (vol *Volume) takeStagingMount(fresh *Volume) {
 }
 
 // takePodMounts makes vol track the pod mounts of the volume object it
-// replaces. They outlive a staging mount: none of them depends on it.
+// replaces. They outlive a staging mount: none of them depends on it. So
+// does an unfinished repair of one: the device that the pod's containers
+// still show.
 func (vol *Volume) takePodMounts(replaced *Volume) {
 	replaced.podMounts.Range(func(path, pm any) bool {
 		if readOnly, ok := replaced.publishPaths.Load(path); ok {
 			vol.publishPaths.Store(path, readOnly)
+		}
+		if device, ok := replaced.deadMountDevices.Load(path); ok {
+			vol.deadMountDevices.Store(path, device)
 		}
 		vol.podMounts.Store(path, pm)
 		return true
