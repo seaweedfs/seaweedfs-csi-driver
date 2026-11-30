@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -123,6 +124,34 @@ func TestIntegrationRemountViaSetns(t *testing.T) {
 	// We should still be able to read our own files normally.
 	if _, err := os.ReadDir(root); err != nil {
 		t.Errorf("failed to read test root after remount (namespace leak?): %v", err)
+	}
+}
+
+// TestIntegrationRemountViaSetnsLeavesCallerThread checks that the thread
+// whose mount namespace and cwd setns changed does not go on to run the
+// caller.
+func TestIntegrationRemountViaSetnsLeavesCallerThread(t *testing.T) {
+	skipIfNotRoot(t)
+	root := t.TempDir()
+	original, replacement, target := filepath.Join(root, "original"), filepath.Join(root, "replacement"), filepath.Join(root, "target")
+	for _, d := range []string{original, replacement, target} {
+		if err := os.MkdirAll(d, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pid := startContainer(t, fmt.Sprintf("5eed0001-0000-4000-8000-%012d", os.Getpid()), [][2]string{{original, target}})
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	if err := remountViaSetns(pid, target, replacement, "", false); err != nil {
+		t.Fatalf("remountViaSetns: %v", err)
+	}
+	if cwd, err := os.Readlink("/proc/thread-self/cwd"); err != nil || cwd != wd {
+		t.Errorf("the caller's thread has cwd %q (%v), want %q", cwd, err, wd)
 	}
 }
 

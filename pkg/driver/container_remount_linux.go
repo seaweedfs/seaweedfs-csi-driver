@@ -293,12 +293,20 @@ func isFuseFS(fstype string) bool {
 // If readOnly is true, a second remount is performed with MS_RDONLY to
 // preserve the original read-only semantics of the volume mount.
 func remountViaSetns(containerPID int, containerMountPath, stagingPath, subPath string, readOnly bool) error {
-	// Pin this goroutine to the current OS thread for the duration of
-	// the namespace switch. No other goroutine will be scheduled on
-	// this thread, preventing accidental cross-namespace operations.
-	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
+	done := make(chan error, 1)
+	go func() {
+		// Never unlocked: the thread exits with this goroutine, so the
+		// mount namespace, root and cwd that setns changes on it are not
+		// handed on to other goroutines.
+		runtime.LockOSThread()
+		done <- remountInContainerNamespace(containerPID, containerMountPath, stagingPath, subPath, readOnly)
+	}()
+	return <-done
+}
 
+// remountInContainerNamespace does the work of remountViaSetns on a locked
+// thread that is not reused.
+func remountInContainerNamespace(containerPID int, containerMountPath, stagingPath, subPath string, readOnly bool) error {
 	// Give this thread its own filesystem context (cwd, root, umask).
 	// Go threads share their fs_struct by default, and the kernel
 	// rejects setns(CLONE_NEWNS) when the calling thread shares its
@@ -351,10 +359,9 @@ func remountViaSetns(containerPID int, containerMountPath, stagingPath, subPath 
 	// ALWAYS restore our namespace before returning, even on error.
 	defer func() {
 		if restoreErr := unix.Setns(int(origNS.Fd()), unix.CLONE_NEWNS); restoreErr != nil {
-			// This is a critical error -- the goroutine is stuck in the
-			// wrong namespace. LockOSThread prevents it from affecting
-			// other goroutines, and the deferred UnlockOSThread will
-			// retire the thread. Log loudly.
+			// This is a critical error -- the thread is stuck in the
+			// wrong namespace. It exits with its goroutine, so no other
+			// goroutine runs there. Log loudly.
 			glog.Errorf("container remount: CRITICAL: failed to restore mount namespace: %v", restoreErr)
 		}
 	}()
