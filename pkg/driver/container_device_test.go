@@ -171,6 +171,57 @@ func TestMonitorKeepsDeadPodMountDeviceUntilRepaired(t *testing.T) {
 	}
 }
 
+// A repair of a dead pod mount while the staging mount is down can mount
+// again, fail to set the quota and stop the new mount; the pod mount then
+// has the device of that mount, while its containers still show the dead
+// one. A recovery of the staging mount in between keeps the device of the
+// dead mount for the repair that finally succeeds.
+func TestRecoveryKeepsDeviceOfUnfinishedPodMountRepair(t *testing.T) {
+	ctx := context.Background()
+	oldEndpoint, _ := startFakeMountService(t)
+	stage, stateDir, mounts := stagedThrough(t, oldEndpoint)
+	mounter := &fakeMounter{}
+	ns := restartNodeServer(t, stateDir, currentEndpoint, stage, mounter)
+	ns.mountedFn = func(string, string) (bool, error) { return false, nil }
+	// A bind of another pod keeps the staging mount in use, so the pod
+	// gets a mount of its own.
+	other := filepath.Join(t.TempDir(), "other")
+	mounts.MountPoints = append(mounts.MountPoints, mount.MountPoint{Path: other})
+	ns.fuseMountsFn = fakeFuseMounts(mounts, map[string]string{stage: "0:12", other: "0:12"})
+	target := filepath.Join(t.TempDir(), "target")
+	if _, err := ns.NodePublishVolume(ctx, publishRequest(stage, target)); err != nil {
+		t.Fatalf("publish: %v", err)
+	}
+	calls := recordRemounts(t)
+	origMountPoint := isLikelyNotMountPointFn
+	isLikelyNotMountPointFn = func(string) (bool, error) { return true, nil }
+	t.Cleanup(func() { isLikelyNotMountPointFn = origMountPoint })
+
+	// The pod mount (0:31) dies while the staging mount is down. The repair
+	// mounts again (0:32) but cannot set the quota and stops that mount.
+	ns.isHealthyFn = func(path string) bool { return path != target && path != stage }
+	ns.capacityFn = func(string) (int64, error) { return 1 << 30, nil }
+	ns.retryPublishPaths(stagedVolumeID)
+	tracked, _ := ns.volumes.Load(stagedVolumeID)
+	if pm, own := tracked.(*Volume).podMounts.Load(target); !own || pm.(*podMount).device != "0:32" || len(*calls) != 0 {
+		t.Fatalf("after the failed repair the pod mount is tracked: %v, and %+v was replaced in containers; want it with device 0:32 and nothing replaced", own, *calls)
+	}
+
+	// Recovery stages the volume again.
+	ns.capacityFn = nil
+	ns.recoverVolume(stagedVolumeID)
+	if mounter.mountCalls != 1 {
+		t.Fatalf("recovery staged the volume %d times, want 1", mounter.mountCalls)
+	}
+
+	// The next repair binds the pod to the new staging mount.
+	ns.isHealthyFn = func(path string) bool { return path != target }
+	ns.retryPublishPaths(stagedVolumeID)
+	if want := []remountCall{{path: target, source: stage, device: "0:31"}}; !slices.Equal(*calls, want) {
+		t.Errorf("replaced in the containers %+v, want %+v", *calls, want)
+	}
+}
+
 // A restarted node plugin knows the device of each pod mount it restores.
 func TestMountStateRestoresPodMountDevice(t *testing.T) {
 	ctx := context.Background()
