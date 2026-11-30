@@ -355,7 +355,9 @@ func (ns *NodeServer) existingMountUnmounter(volumeID, targetPath, mountEndpoint
 // service itself, that service is asked: it knows its own mounts, whatever
 // the mount state says or lacks. A mount service that cannot be asked, such
 // as one without the request, leaves the question open, and the staging
-// mount is then used as before. The caller holds the volume lock.
+// mount is then used as before. A mount of another service that the mount
+// state names no service for is taken to be the previous mount service's,
+// if the operator has named one. The caller holds the volume lock.
 func (ns *NodeServer) stagedByOtherService(vol *Volume) bool {
 	if vol.mountEndpoint == ns.Driver.mountEndpoint {
 		return false
@@ -366,6 +368,13 @@ func (ns *NodeServer) stagedByOtherService(vol *Volume) bool {
 		return false
 	}
 	if !mounted {
+		if previous := ns.Driver.PreviousMountEndpoint; vol.mountEndpoint == "" && previous != "" && previous != ns.Driver.mountEndpoint {
+			if unmounter, err := ns.existingMountUnmounter(vol.VolumeId, vol.StagedPath, previous); err == nil {
+				glog.Infof("volume %s: no mount service is recorded for the mount at %s, taking it to be the previous one's at %s", vol.VolumeId, vol.StagedPath, previous)
+				vol.unmounter = unmounter
+				vol.mountEndpoint = previous
+			}
+		}
 		return true
 	}
 	if unmounter, err := ns.existingMountUnmounter(vol.VolumeId, vol.StagedPath, ns.Driver.mountEndpoint); err == nil {
@@ -806,7 +815,12 @@ func (ns *NodeServer) NodeUnstageVolume(ctx context.Context, req *csi.NodeUnstag
 		// Also clean up cache directory and socket if they exist
 		CleanupVolumeResources(ns.Driver, volumeID)
 	} else {
-		if err := volume.(*Volume).Unstage(stagingTargetPath); err != nil {
+		vol := volume.(*Volume)
+		if vol.mountEndpoint == "" {
+			// Nothing recorded which mount service has to stop the mount.
+			ns.stagedByOtherService(vol)
+		}
+		if err := vol.Unstage(stagingTargetPath); err != nil {
 			return nil, status.Error(codes.Internal, err.Error())
 		} else {
 			ns.volumes.Delete(volumeID)

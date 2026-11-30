@@ -9,6 +9,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs-csi-driver/pkg/datalocality"
 	"github.com/seaweedfs/seaweedfs-csi-driver/pkg/driver"
+	"github.com/seaweedfs/seaweedfs-csi-driver/pkg/mountmanager"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	flag "github.com/seaweedfs/seaweedfs/weed/util/fla9"
 )
@@ -31,6 +32,7 @@ var (
 	cacheDir             = flag.String("cacheDir", os.TempDir(), "local cache directory for file chunks and meta data")
 	kubeletPluginsDir    = flag.String("kubeletPluginsDir", "", "host path of the kubelet CSI plugins directory (e.g. /var/lib/kubelet/plugins); when set, orphan globalmount directories left by a mount restart are swept automatically")
 	mountStateDir        = flag.String("mountStateDir", "", "host-backed directory for restoring mount tracking after node plugin restarts")
+	previousEndpoint     = flag.String("previousMountEndpoint", "", "endpoint of the mount service that made the staging mounts for which the mount state names no mount service; such a mount is stopped through it, and replaced once no pod uses it")
 	uidMap               = flag.String("map.uid", "", "map local uid to uid on filer, comma-separated <local_uid>:<filer_uid>")
 	gidMap               = flag.String("map.gid", "", "map local gid to gid on filer, comma-separated <local_gid>:<filer_gid>")
 	dataCenter           = flag.String("dataCenter", "", "dataCenter this node is running in (locality-definition)")
@@ -100,6 +102,7 @@ func main() {
 	drv.CacheDir = *cacheDir
 	drv.KubeletPluginsDir = *kubeletPluginsDir
 	drv.MountStateDir = *mountStateDir
+	drv.PreviousMountEndpoint = *previousEndpoint
 	drv.UidMap = *uidMap
 	drv.GidMap = *gidMap
 	drv.DataCenter = *dataCenter
@@ -132,6 +135,12 @@ func convertRequiredValues() error {
 func checkPreconditions(runNode bool) error {
 	if err := driver.CheckDataLocality(&dataLocality, dataCenter); err != nil {
 		return err
+	}
+
+	if *previousEndpoint != "" {
+		if _, err := mountmanager.NewClient(*previousEndpoint); err != nil {
+			return fmt.Errorf("previousMountEndpoint: %w", err)
+		}
 	}
 
 	if runNode {

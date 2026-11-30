@@ -228,6 +228,13 @@ node:
   # /csi is the host-backed directory for this driver. Needs a csi image that
   # knows --mountStateDir; v1.4.40 and older exit on the unknown flag.
   mountStateDir: ""
+  # Endpoint of the mount service that the node plugin used before, while a
+  # new mount service runs next to the old one. A staging mount for which the
+  # mount state names no mount service, and that the new service does not
+  # hold, is taken to be the old service's: the node plugin stops it through
+  # that service and replaces it once no pod uses it. Needs a csi image that
+  # knows --previousMountEndpoint.
+  previousMountEndpoint: ""
   # When seaweedfs-csi-driver-node pod on node is recreated, all pods on same node using seaweed-csi PV will stop working.
   # For safe update set updateStrategy.type: OnDelete and manually move pods who use seaweed-csi PV, then delete  seaweedfs-csi-driver-node damonset pod
   updateStrategy:
