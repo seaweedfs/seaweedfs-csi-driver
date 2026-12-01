@@ -45,6 +45,14 @@ func mountStateName(volumeID string) string {
 // replacement node plugin read a complete record even if the old Pod exits
 // while changing the mount.
 func (ns *NodeServer) saveMountState(vol *Volume) error {
+	err := ns.writeMountState(vol)
+	// A volume whose state could not be written stays marked, and the
+	// health monitor saves it again.
+	vol.mountStateStale.Store(err != nil)
+	return err
+}
+
+func (ns *NodeServer) writeMountState(vol *Volume) error {
 	dir := ns.Driver.MountStateDir
 	if dir == "" {
 		return nil

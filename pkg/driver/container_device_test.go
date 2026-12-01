@@ -523,3 +523,56 @@ func TestMountStateDropsDeadMountDeviceOfFinishedRepair(t *testing.T) {
 		t.Errorf("replaced in the containers %+v, want %+v", *calls, want)
 	}
 }
+
+// A repair that finishes while the mount state cannot be written leaves the
+// record of the dead mount on disk. Once every path is healthy again, a later
+// sweep still saves the state, so a restart does not restore that record next
+// to the new mount.
+func TestMonitorSavesMountStateAfterFailedSaveOfFinishedRepair(t *testing.T) {
+	ctx := context.Background()
+	endpoint, _ := startFakeMountService(t)
+	stage, stateDir, mounts := stagedThrough(t, "unix:///tmp/old-mount-service.sock")
+	mounter := &fakeMounter{}
+	ns := restartNodeServer(t, stateDir, endpoint, stage, mounter)
+	ns.mountedFn = func(string, string) (bool, error) { return false, nil }
+	ns.fuseMountsFn = fakeFuseMounts(mounts, map[string]string{stage: "0:12"})
+	target := filepath.Join(t.TempDir(), "target")
+	if _, err := ns.NodePublishVolume(ctx, publishRequest(stage, target)); err != nil {
+		t.Fatalf("publish: %v", err)
+	}
+	recordRemounts(t)
+	origMountPoint, origStatfs := isLikelyNotMountPointFn, statfsFn
+	isLikelyNotMountPointFn = func(string) (bool, error) { return false, nil }
+	statfsFn = func(string) error { return syscall.ENOTCONN }
+	t.Cleanup(func() { isLikelyNotMountPointFn, statfsFn = origMountPoint, origStatfs })
+
+	// The pod mount (0:31) dies and the first repair cannot mount again: the
+	// mount state records 0:31.
+	ns.isHealthyFn = func(path string) bool { return path != target }
+	mounter.mountErr = errors.New("the mount service is busy")
+	ns.retryPublishPaths(stagedVolumeID)
+
+	// The second repair finishes, but the mount state cannot be written.
+	notDir := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(notDir, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ns.Driver.MountStateDir = notDir
+	mounter.mountErr = nil
+	isLikelyNotMountPointFn = func(string) (bool, error) { return true, nil }
+	ns.retryPublishPaths(stagedVolumeID)
+
+	// Every path is healthy and the directory works again: a sweep saves.
+	ns.Driver.MountStateDir = stateDir
+	ns.isHealthyFn = func(string) bool { return true }
+	ns.performVolumeHealthCheck(stagedVolumeID)
+
+	restarted := restartNodeServer(t, stateDir, endpoint, stage, &fakeMounter{}, target)
+	tracked, ok := restarted.volumes.Load(stagedVolumeID)
+	if !ok {
+		t.Fatal("lost the staged volume across restart")
+	}
+	if device, ok := tracked.(*Volume).deadMountDevices.Load(target); ok {
+		t.Errorf("restored device %v of a finished repair", device)
+	}
+}
