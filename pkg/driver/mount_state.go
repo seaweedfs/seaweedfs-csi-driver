@@ -12,6 +12,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs-csi-driver/pkg/mountmanager"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"k8s.io/mount-utils"
 )
 
 type mountState struct {
@@ -30,6 +31,10 @@ type mountState struct {
 	// QuotaFailed lists the pod mounts that got no quota and could not be
 	// stopped either. They are kept even before a publish succeeds.
 	QuotaFailed []string `json:"quotaFailed,omitempty"`
+	// DeadMountDevices lists the publish paths whose repair has not
+	// finished, each with the device of the dead mount that the pod's
+	// containers still show.
+	DeadMountDevices map[string]string `json:"deadMountDevices,omitempty"`
 }
 
 func mountStateName(volumeID string) string {
@@ -67,6 +72,14 @@ func (ns *NodeServer) saveMountState(vol *Volume) error {
 		return true
 	})
 
+	vol.deadMountDevices.Range(func(path, device any) bool {
+		if state.DeadMountDevices == nil {
+			state.DeadMountDevices = make(map[string]string)
+		}
+		state.DeadMountDevices[path.(string)] = device.(string)
+		return true
+	})
+
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
@@ -101,6 +114,12 @@ func (state *mountState) validEndpoints() bool {
 		}
 	}
 	return validRecordedEndpoint(state.MountEndpoint)
+}
+
+// pathExists reports whether path is there, also as a dead mount.
+func pathExists(path string) bool {
+	_, err := os.Lstat(path)
+	return err == nil || mount.IsCorruptedMnt(err)
 }
 
 func (ns *NodeServer) removeMountState(volumeID string) error {
@@ -153,12 +172,20 @@ func (ns *NodeServer) restoreMountState(listMounts func() (map[string]string, er
 			continue
 		}
 		stagingPath := filepath.Clean(state.StagingPath)
+		deadDevices := make(map[string]string)
+		for target, device := range state.DeadMountDevices {
+			if device != "" {
+				deadDevices[filepath.Clean(target)] = device
+			}
+		}
 		// A target keeps a dead or older FUSE bind when recovery failed
 		// part way; tracking it lets the health monitor bind it again.
 		published := make(map[string]bool)
 		for target, readOnly := range state.PublishPaths {
 			target = filepath.Clean(target)
-			if mounts[target] != "" {
+			// The target of a repair that had not finished may have no
+			// mount, but its pod's containers still show the dead one.
+			if _, pending := deadDevices[target]; mounts[target] != "" || pending && pathExists(target) {
 				published[target] = readOnly
 			}
 		}
@@ -182,6 +209,11 @@ func (ns *NodeServer) restoreMountState(listMounts func() (map[string]string, er
 		vol.stagingLost = mounts[stagingPath] == ""
 		for target, readOnly := range published {
 			vol.AddPublishPath(target, readOnly)
+		}
+		for target, device := range deadDevices {
+			if _, ok := published[target]; ok {
+				vol.deadMountDevices.Store(target, device)
+			}
 		}
 		for target, mountEndpoint := range state.PodMounts {
 			target = filepath.Clean(target)
