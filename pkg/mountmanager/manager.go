@@ -1,10 +1,9 @@
 package mountmanager
 
 import (
-	"bufio"
+	"bytes"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -418,6 +417,8 @@ type mountEntry struct {
 type weedMountProcess struct {
 	cmd    *exec.Cmd
 	target string
+	// output forwards the process's stdout and stderr to the log.
+	output []*logForwarder
 	// exited is closed as soon as cmd.Wait() returns, so callers can
 	// detect that the weed mount process is gone without waiting for
 	// the post-exit FUSE unmount step.
@@ -427,18 +428,31 @@ type weedMountProcess struct {
 	done chan struct{}
 }
 
-func startWeedMountProcess(command string, args []string, target string, volumeID string) (*weedMountProcess, error) {
-	cmd := exec.Command(command, args...)
+// weedOutputWaitDelay bounds how long Wait keeps reading the output pipes
+// after the weed mount process has exited, in case something it started
+// still holds them open.
+const weedOutputWaitDelay = 3 * time.Second
 
-	// Capture stdout/stderr and log with volume ID prefix for better debugging
-	stdoutPipe, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, fmt.Errorf("creating stdout pipe: %w", err)
-	}
-	stderrPipe, err := cmd.StderrPipe()
-	if err != nil {
-		return nil, fmt.Errorf("creating stderr pipe: %w", err)
-	}
+// newWeedCommand returns the weed mount command with its stdout and stderr
+// logged line by line with the volume ID prefix.
+//
+// The output goes to writers rather than StdoutPipe/StderrPipe: exec.Cmd then
+// copies each pipe until EOF and Wait returns only after that, so the last
+// lines of a dying weed (a fatal message) are logged before its exit status.
+// StdoutPipe and StderrPipe would be closed by Wait as soon as the process
+// exits, which can drop what is still in them.
+func newWeedCommand(command string, args []string, volumeID string) (*exec.Cmd, []*logForwarder) {
+	cmd := exec.Command(command, args...)
+	stdout := newLogForwarder(volumeID, "stdout")
+	stderr := newLogForwarder(volumeID, "stderr")
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	cmd.WaitDelay = weedOutputWaitDelay
+	return cmd, []*logForwarder{stdout, stderr}
+}
+
+func startWeedMountProcess(command string, args []string, target string, volumeID string) (*weedMountProcess, error) {
+	cmd, output := newWeedCommand(command, args, volumeID)
 
 	glog.V(0).Infof("[%s] Starting weed mount: %s %s", volumeID, command, strings.Join(args, " "))
 
@@ -446,13 +460,10 @@ func startWeedMountProcess(command string, args []string, target string, volumeI
 		return nil, fmt.Errorf("starting weed mount: %w", err)
 	}
 
-	// Forward stdout/stderr with volume ID prefix for better debugging
-	go forwardLogs(stdoutPipe, volumeID, "stdout")
-	go forwardLogs(stderrPipe, volumeID, "stderr")
-
 	process := &weedMountProcess{
 		cmd:    cmd,
 		target: target,
+		output: output,
 		exited: make(chan struct{}),
 		done:   make(chan struct{}),
 	}
@@ -470,7 +481,12 @@ func startWeedMountProcess(command string, args []string, target string, volumeI
 }
 
 func (p *weedMountProcess) wait() {
-	if err := p.cmd.Wait(); err != nil {
+	err := p.cmd.Wait()
+	// Wait has copied all of the output; log a last line that had no newline.
+	for _, f := range p.output {
+		f.flush()
+	}
+	if err != nil {
 		glog.Errorf("weed mount exit (pid: %d, target: %s): %v", p.cmd.Process.Pid, p.target, err)
 	} else {
 		glog.Infof("weed mount exit (pid: %d, target: %s)", p.cmd.Process.Pid, p.target)
@@ -536,13 +552,97 @@ func waitForMount(path string, timeout time.Duration) error {
 	}
 }
 
-// forwardLogs reads from a pipe and logs each line with a volume ID prefix.
-func forwardLogs(pipe io.ReadCloser, volumeID string, stream string) {
-	scanner := bufio.NewScanner(pipe)
-	for scanner.Scan() {
-		glog.Infof("[%s] %s: %s", volumeID, stream, scanner.Text())
+// A forwarded line longer than logLineHead+logLineTail bytes keeps its first
+// logLineHead and last logLineTail bytes (glog puts a fatal error after the
+// message, at the end of the line).
+const (
+	logLineHead = 60 << 10
+	logLineTail = 4 << 10
+)
+
+// logForwarder logs what a weed mount process writes to its stdout or stderr,
+// one log line per output line, prefixed with the volume ID.
+//
+// Write always takes everything it is given, so the process never blocks on a
+// full pipe, however long its lines are. A bufio.Scanner stops reading at the
+// first line over 64 KiB; once the pipe fills, every weed goroutine that logs
+// blocks behind glog's lock and the mount hangs.
+type logForwarder struct {
+	volumeID string
+	stream   string
+	logf     func(format string, args ...interface{})
+
+	mu      sync.Mutex
+	head    []byte // the current line, up to logLineHead bytes
+	tail    []byte // its last logLineTail bytes after head is full
+	dropped int    // bytes of the current line between head and tail
+}
+
+func newLogForwarder(volumeID, stream string) *logForwarder {
+	return &logForwarder{volumeID: volumeID, stream: stream, logf: glog.Infof}
+}
+
+func (f *logForwarder) Write(p []byte) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := len(p)
+	for len(p) > 0 {
+		i := bytes.IndexByte(p, '\n')
+		if i < 0 {
+			f.add(p)
+			break
+		}
+		f.add(p[:i])
+		f.emit()
+		p = p[i+1:]
 	}
-	if err := scanner.Err(); err != nil {
-		glog.Warningf("[%s] error reading %s: %v", volumeID, stream, err)
+	return n, nil
+}
+
+// add appends b to the current line, keeping only its head and tail.
+func (f *logForwarder) add(b []byte) {
+	if room := logLineHead - len(f.head); room > 0 {
+		if len(b) <= room {
+			f.head = append(f.head, b...)
+			return
+		}
+		f.head = append(f.head, b[:room]...)
+		b = b[room:]
+	}
+	if len(b) >= logLineTail {
+		f.dropped += len(f.tail) + len(b) - logLineTail
+		f.tail = append(f.tail[:0], b[len(b)-logLineTail:]...)
+		return
+	}
+	f.tail = append(f.tail, b...)
+	if extra := len(f.tail) - logLineTail; extra > 0 {
+		f.dropped += extra
+		f.tail = f.tail[:copy(f.tail, f.tail[extra:])]
+	}
+}
+
+// emit logs the current line and starts a new one.
+func (f *logForwarder) emit() {
+	head, tail := f.head, f.tail
+	// like bufio.ScanLines, drop the \r of a \r\n line end
+	if len(tail) > 0 {
+		tail = bytes.TrimSuffix(tail, []byte{'\r'})
+	} else {
+		head = bytes.TrimSuffix(head, []byte{'\r'})
+	}
+	if f.dropped > 0 {
+		f.logf("[%s] %s: %s ...[%d bytes not logged]... %s", f.volumeID, f.stream, head, f.dropped, tail)
+	} else {
+		f.logf("[%s] %s: %s%s", f.volumeID, f.stream, head, tail)
+	}
+	f.head, f.tail, f.dropped = f.head[:0], f.tail[:0], 0
+}
+
+// flush logs a last line that did not end with a newline.
+func (f *logForwarder) flush() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.head) > 0 || len(f.tail) > 0 || f.dropped > 0 {
+		f.emit()
 	}
 }
