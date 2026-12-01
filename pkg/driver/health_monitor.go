@@ -239,9 +239,6 @@ func (ns *NodeServer) retryPublishPaths(volumeID string) {
 	}
 
 	republished := false
-	// recorded is set when a repair that did not finish has recorded a
-	// device that the mount state does not hold yet.
-	recorded := false
 	vol.publishPaths.Range(func(k, v interface{}) bool {
 		path := k.(string)
 		readOnly := v.(bool)
@@ -268,7 +265,7 @@ func (ns *NodeServer) retryPublishPaths(volumeID string) {
 		oldDevice := ns.containerDevice(vol, path, pm)
 		if recordedDevice, ok := vol.deadMountDevices.Load(path); oldDevice != "" && (!ok || recordedDevice != oldDevice) {
 			vol.deadMountDevices.Store(path, oldDevice)
-			recorded = true
+			vol.mountStateStale = true
 		}
 		if own {
 			if err := ns.unmountForPod(volumeID, path, pm.(*podMount)); err != nil {
@@ -304,9 +301,11 @@ func (ns *NodeServer) retryPublishPaths(volumeID string) {
 		return true
 	})
 	// A path can have changed between a bind and a mount of its own.
-	if republished || recorded {
+	if republished || vol.mountStateStale {
 		if err := ns.saveMountState(vol); err != nil {
 			glog.Warningf("mount state: could not record the publish paths of volume %s: %v", volumeID, err)
+		} else {
+			vol.mountStateStale = false
 		}
 	}
 }
@@ -517,6 +516,7 @@ func (ns *NodeServer) recoverVolume(volumeID string) {
 	// a restart does not look for it at the service of the old mount.
 	if err := ns.saveMountState(newVol); err != nil {
 		glog.Warningf("mount state: could not record the recovered mount of volume %s: %v", volumeID, err)
+		newVol.mountStateStale = true
 	}
 
 	// Step 7: Replace stale FUSE mounts inside pod containers (rprivate

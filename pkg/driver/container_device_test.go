@@ -359,12 +359,13 @@ func TestMountStateKeepsDeadMountDeviceOfUnfinishedRepairAcrossRestart(t *testin
 		t.Errorf("restored device %v of a repair that has finished", device)
 	}
 
-	// A record of a pod that is gone does not bring its path back.
+	// A record of a pod that is gone (kubelet removed the directory of its
+	// volume) does not bring its path back.
 	tracked.(*Volume).deadMountDevices.Store(target, "0:31")
 	if err := again.saveMountState(tracked.(*Volume)); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.RemoveAll(target); err != nil {
+	if err := os.RemoveAll(filepath.Dir(target)); err != nil {
 		t.Fatal(err)
 	}
 	gone := restartNodeServer(t, stateDir, currentEndpoint, stage, &fakeMounter{})
@@ -374,5 +375,151 @@ func TestMountStateKeepsDeadMountDeviceOfUnfinishedRepairAcrossRestart(t *testin
 	}
 	if _, pending := tracked.(*Volume).deadMountDevices.Load(target); pending {
 		t.Errorf("restored a record for the removed path %s", target)
+	}
+}
+
+// A repair of a dead pod mount while the staging mount is down can mount
+// again, fail to set the quota and stop the new mount, which removes the
+// target directory. The device of the dead mount stays recorded, and a
+// restart still finishes the repair with it.
+func TestMountStateKeepsDeadMountDeviceAfterQuotaCleanupRemovedTarget(t *testing.T) {
+	ctx := context.Background()
+	// The restarted plugin stops the pod mount through its mount service.
+	endpoint, _ := startFakeMountService(t)
+	stage, stateDir, mounts := stagedThrough(t, "unix:///tmp/old-mount-service.sock")
+	mounter := &fakeMounter{}
+	ns := restartNodeServer(t, stateDir, endpoint, stage, mounter)
+	ns.mountedFn = func(string, string) (bool, error) { return false, nil }
+	ns.fuseMountsFn = fakeFuseMounts(mounts, map[string]string{stage: "0:12"})
+	volumeDir := t.TempDir()
+	target := filepath.Join(volumeDir, "mount")
+	if _, err := ns.NodePublishVolume(ctx, publishRequest(stage, target)); err != nil {
+		t.Fatalf("publish: %v", err)
+	}
+	if err := os.MkdirAll(target, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	calls := recordRemounts(t)
+	origMountPoint := isLikelyNotMountPointFn
+	isLikelyNotMountPointFn = func(string) (bool, error) { return true, nil }
+	t.Cleanup(func() { isLikelyNotMountPointFn = origMountPoint })
+
+	// The pod mount (0:31) dies while the staging mount is down. The repair
+	// mounts again but cannot set the quota, and stopping that mount
+	// removes the target directory.
+	ns.isHealthyFn = func(path string) bool { return path != target && path != stage }
+	ns.capacityFn = func(string) (int64, error) { return 1 << 30, nil }
+	ns.retryPublishPaths(stagedVolumeID)
+	if _, err := os.Stat(target); !os.IsNotExist(err) {
+		t.Fatalf("the target directory is still there after the failed repair: %v", err)
+	}
+
+	// The node plugin restarts and finishes the repair.
+	restarted := restartNodeServer(t, stateDir, endpoint, stage, &fakeMounter{})
+	restarted.mountedFn = func(string, string) (bool, error) { return false, nil }
+	restarted.fuseMountsFn = func() (map[string]string, error) { return map[string]string{stage: "0:12"}, nil }
+	restarted.isHealthyFn = func(path string) bool { return path != target }
+	restarted.retryPublishPaths(stagedVolumeID)
+	if want := []remountCall{{path: target, source: target, device: "0:31"}}; !slices.Equal(*calls, want) {
+		t.Errorf("after the restart replaced in the containers %+v, want %+v", *calls, want)
+	}
+}
+
+// A save of the mount state that fails is tried again by a later sweep,
+// although the device it holds has not changed since.
+func TestMonitorRetriesFailedSaveOfDeadMountDevice(t *testing.T) {
+	ctx := context.Background()
+	stage, stateDir, mounts := stagedThrough(t, "unix:///tmp/old-mount-service.sock")
+	mounter := &fakeMounter{}
+	ns := restartNodeServer(t, stateDir, currentEndpoint, stage, mounter)
+	ns.mountedFn = func(string, string) (bool, error) { return false, nil }
+	ns.fuseMountsFn = fakeFuseMounts(mounts, map[string]string{stage: "0:12"})
+	target := filepath.Join(t.TempDir(), "target")
+	if _, err := ns.NodePublishVolume(ctx, publishRequest(stage, target)); err != nil {
+		t.Fatalf("publish: %v", err)
+	}
+	if err := os.MkdirAll(target, 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	origMountPoint, origStatfs := isLikelyNotMountPointFn, statfsFn
+	isLikelyNotMountPointFn = func(string) (bool, error) { return false, nil }
+	statfsFn = func(string) error { return syscall.ENOTCONN }
+	t.Cleanup(func() { isLikelyNotMountPointFn, statfsFn = origMountPoint, origStatfs })
+	ns.isHealthyFn = func(path string) bool { return path != target }
+	mounter.mountErr = errors.New("the mount service is busy")
+
+	// The first repair fails and so does the save of its record; the second
+	// repair fails again with the same device.
+	notDir := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(notDir, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ns.Driver.MountStateDir = notDir
+	ns.retryPublishPaths(stagedVolumeID)
+	ns.retryPublishPaths(stagedVolumeID)
+
+	// The directory works again: a later sweep saves the record.
+	ns.Driver.MountStateDir = stateDir
+	ns.retryPublishPaths(stagedVolumeID)
+	restarted := restartNodeServer(t, stateDir, currentEndpoint, stage, &fakeMounter{})
+	tracked, ok := restarted.volumes.Load(stagedVolumeID)
+	if !ok {
+		t.Fatal("lost the staged volume across restart")
+	}
+	if device, _ := tracked.(*Volume).deadMountDevices.Load(target); device != "0:31" {
+		t.Errorf("restored device %v for the unfinished repair, want 0:31", device)
+	}
+}
+
+// Once a repair has given the containers the new mount, the record of the
+// dead one is gone from the mount state too. A restart with the new mount
+// live, and its death later, replace that mount in the containers, not the
+// device that the finished repair had recorded.
+func TestMountStateDropsDeadMountDeviceOfFinishedRepair(t *testing.T) {
+	ctx := context.Background()
+	endpoint, _ := startFakeMountService(t)
+	stage, stateDir, mounts := stagedThrough(t, "unix:///tmp/old-mount-service.sock")
+	mounter := &fakeMounter{}
+	ns := restartNodeServer(t, stateDir, endpoint, stage, mounter)
+	ns.mountedFn = func(string, string) (bool, error) { return false, nil }
+	ns.fuseMountsFn = fakeFuseMounts(mounts, map[string]string{stage: "0:12"})
+	target := filepath.Join(t.TempDir(), "target")
+	if _, err := ns.NodePublishVolume(ctx, publishRequest(stage, target)); err != nil {
+		t.Fatalf("publish: %v", err)
+	}
+	calls := recordRemounts(t)
+	origMountPoint, origStatfs := isLikelyNotMountPointFn, statfsFn
+	isLikelyNotMountPointFn = func(string) (bool, error) { return false, nil }
+	statfsFn = func(string) error { return syscall.ENOTCONN }
+	t.Cleanup(func() { isLikelyNotMountPointFn, statfsFn = origMountPoint, origStatfs })
+
+	// The pod mount (0:31) dies; the first repair cannot mount again, the
+	// second one does.
+	ns.isHealthyFn = func(path string) bool { return path != target }
+	mounter.mountErr = errors.New("the mount service is busy")
+	ns.retryPublishPaths(stagedVolumeID)
+	mounter.mountErr = nil
+	isLikelyNotMountPointFn = func(string) (bool, error) { return true, nil }
+	ns.retryPublishPaths(stagedVolumeID)
+	if want := []remountCall{{path: target, source: target, device: "0:31"}}; !slices.Equal(*calls, want) {
+		t.Fatalf("replaced in the containers %+v, want %+v", *calls, want)
+	}
+
+	// The plugin restarts with the new mount (0:57) live, and it dies.
+	restarted := restartNodeServer(t, stateDir, endpoint, stage, &fakeMounter{}, target)
+	restarted.mountedFn = func(string, string) (bool, error) { return false, nil }
+	restarted.fuseMountsFn = func() (map[string]string, error) {
+		return map[string]string{stage: "0:12", target: "0:57"}, nil
+	}
+	isLikelyNotMountPointFn = func(string) (bool, error) { return false, nil }
+	restarted.isHealthyFn = func(path string) bool { return path != target }
+	restarted.retryPublishPaths(stagedVolumeID)
+	want := []remountCall{
+		{path: target, source: target, device: "0:31"},
+		{path: target, source: target, device: "0:57"},
+	}
+	if !slices.Equal(*calls, want) {
+		t.Errorf("replaced in the containers %+v, want %+v", *calls, want)
 	}
 }
