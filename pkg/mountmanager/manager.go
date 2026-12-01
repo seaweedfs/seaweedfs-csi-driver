@@ -526,7 +526,7 @@ func (p *weedMountProcess) stop() error {
 	select {
 	case <-p.done:
 		return nil
-	case <-time.After(1 * time.Second):
+	case <-time.After(weedOutputWaitDelay + time.Second):
 		return errors.New("timed out waiting for weed mount to stop")
 	}
 }
