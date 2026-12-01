@@ -46,6 +46,10 @@ type Volume struct {
 	// pod mounts that the monitor stopped but could not mount again.
 	// targetPath (string) -> "major:minor"
 	deadMountDevices sync.Map
+	// mountStateStale marks a record of deadMountDevices that the mount
+	// state does not hold yet, because saving it failed. The volume lock
+	// guards it.
+	mountStateStale bool
 	// stagingLost marks a volume restored while only its pod binds were
 	// mounted; it publishes again once recovery re-stages it.
 	stagingLost bool

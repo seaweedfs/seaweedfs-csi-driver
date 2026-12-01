@@ -184,8 +184,12 @@ func (ns *NodeServer) restoreMountState(listMounts func() (map[string]string, er
 		for target, readOnly := range state.PublishPaths {
 			target = filepath.Clean(target)
 			// The target of a repair that had not finished may have no
-			// mount, but its pod's containers still show the dead one.
-			if _, pending := deadDevices[target]; mounts[target] != "" || pending && pathExists(target) {
+			// mount, and not even a directory: stopping a mount that gets
+			// no quota removes it. Its pod's containers still show the
+			// dead mount. Kubelet creates the directory that holds the
+			// target with the pod's volume and removes it with the pod's
+			// volume, so the pod is still there while that exists.
+			if _, pending := deadDevices[target]; mounts[target] != "" || pending && pathExists(filepath.Dir(target)) {
 				published[target] = readOnly
 			}
 		}
