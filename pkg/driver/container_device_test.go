@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"os"
 	"path/filepath"
 	"slices"
 	"syscall"
@@ -305,5 +306,73 @@ func TestRecoveryRecordsDeviceOfPodItCouldNotBind(t *testing.T) {
 				t.Errorf("device %v is still recorded after the pod was bound again", device)
 			}
 		})
+	}
+}
+
+// A repair that stops a dead pod mount but cannot mount it again records the
+// device of the dead mount in the mount state. A node plugin restarted in
+// that window, with no mount at the path, finishes the repair and replaces
+// only the container mounts of that device. Once the repair has finished, a
+// restart restores no record, and the record of a pod that is gone is
+// dropped.
+func TestMountStateKeepsDeadMountDeviceOfUnfinishedRepairAcrossRestart(t *testing.T) {
+	ctx := context.Background()
+	stage, stateDir, mounts := stagedThrough(t, "unix:///tmp/old-mount-service.sock")
+	mounter := &fakeMounter{}
+	ns := restartNodeServer(t, stateDir, currentEndpoint, stage, mounter)
+	ns.mountedFn = func(string, string) (bool, error) { return false, nil }
+	ns.fuseMountsFn = fakeFuseMounts(mounts, map[string]string{stage: "0:12"})
+	target := filepath.Join(t.TempDir(), "target")
+	if _, err := ns.NodePublishVolume(ctx, publishRequest(stage, target)); err != nil {
+		t.Fatalf("publish: %v", err)
+	}
+	if err := os.MkdirAll(target, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	calls := recordRemounts(t)
+
+	// The pod mount (0:31) dies. The repair stops it but cannot mount again.
+	origMountPoint, origStatfs := isLikelyNotMountPointFn, statfsFn
+	isLikelyNotMountPointFn = func(string) (bool, error) { return false, nil }
+	statfsFn = func(string) error { return syscall.ENOTCONN }
+	t.Cleanup(func() { isLikelyNotMountPointFn, statfsFn = origMountPoint, origStatfs })
+	ns.isHealthyFn = func(path string) bool { return path != target }
+	mounter.mountErr = errors.New("the mount service is busy")
+	ns.retryPublishPaths(stagedVolumeID)
+
+	// The node plugin restarts. Nothing is mounted at the path.
+	restartedMounter := &fakeMounter{}
+	restarted := restartNodeServer(t, stateDir, currentEndpoint, stage, restartedMounter)
+	restarted.mountedFn = func(string, string) (bool, error) { return false, nil }
+	restarted.fuseMountsFn = func() (map[string]string, error) { return map[string]string{stage: "0:12"}, nil }
+	isLikelyNotMountPointFn = func(string) (bool, error) { return true, nil }
+	restarted.isHealthyFn = func(path string) bool { return path != target }
+	restarted.retryPublishPaths(stagedVolumeID)
+	if want := []remountCall{{path: target, source: target, device: "0:31"}}; !slices.Equal(*calls, want) {
+		t.Fatalf("after the restart replaced in the containers %+v, want %+v", *calls, want)
+	}
+
+	// The repair has finished: another restart restores no record.
+	again := restartNodeServer(t, stateDir, currentEndpoint, stage, &fakeMounter{}, target)
+	tracked, _ := again.volumes.Load(stagedVolumeID)
+	if device, pending := tracked.(*Volume).deadMountDevices.Load(target); pending {
+		t.Errorf("restored device %v of a repair that has finished", device)
+	}
+
+	// A record of a pod that is gone does not bring its path back.
+	tracked.(*Volume).deadMountDevices.Store(target, "0:31")
+	if err := again.saveMountState(tracked.(*Volume)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(target); err != nil {
+		t.Fatal(err)
+	}
+	gone := restartNodeServer(t, stateDir, currentEndpoint, stage, &fakeMounter{})
+	tracked, _ = gone.volumes.Load(stagedVolumeID)
+	if tracked.(*Volume).HasPublishPath(target) {
+		t.Errorf("tracked the removed path %s because of its record", target)
+	}
+	if _, pending := tracked.(*Volume).deadMountDevices.Load(target); pending {
+		t.Errorf("restored a record for the removed path %s", target)
 	}
 }
