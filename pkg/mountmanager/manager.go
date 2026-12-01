@@ -434,13 +434,8 @@ type weedMountProcess struct {
 const weedOutputWaitDelay = 3 * time.Second
 
 // newWeedCommand returns the weed mount command with its stdout and stderr
-// logged line by line with the volume ID prefix.
-//
-// The output goes to writers rather than StdoutPipe/StderrPipe: exec.Cmd then
-// copies each pipe until EOF and Wait returns only after that, so the last
-// lines of a dying weed (a fatal message) are logged before its exit status.
-// StdoutPipe and StderrPipe would be closed by Wait as soon as the process
-// exits, which can drop what is still in them.
+// logged line by line. Wait returns only after the output is copied to EOF,
+// so the last lines of a dying weed are logged before its exit status.
 func newWeedCommand(command string, args []string, volumeID string) (*exec.Cmd, []*logForwarder) {
 	cmd := exec.Command(command, args...)
 	stdout := newLogForwarder(volumeID, "stdout")
@@ -561,12 +556,8 @@ const (
 )
 
 // logForwarder logs what a weed mount process writes to its stdout or stderr,
-// one log line per output line, prefixed with the volume ID.
-//
-// Write always takes everything it is given, so the process never blocks on a
-// full pipe, however long its lines are. A bufio.Scanner stops reading at the
-// first line over 64 KiB; once the pipe fills, every weed goroutine that logs
-// blocks behind glog's lock and the mount hangs.
+// one log line per output line, prefixed with the volume ID. Write always takes
+// everything it is given, so weed never blocks on a full pipe.
 type logForwarder struct {
 	volumeID string
 	stream   string
