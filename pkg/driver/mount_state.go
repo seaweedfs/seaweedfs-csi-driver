@@ -35,6 +35,15 @@ type mountState struct {
 	// finished, each with the device of the dead mount that the pod's
 	// containers still show.
 	DeadMountDevices map[string]string `json:"deadMountDevices,omitempty"`
+	// BootID is the boot of the node the record was written in. No
+	// container shows a dead mount of an earlier boot.
+	BootID string `json:"bootID,omitempty"`
+}
+
+// bootIDFn returns the id of the node's current boot. Overridable in tests.
+var bootIDFn = func() string {
+	id, _ := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	return strings.TrimSpace(string(id))
 }
 
 func mountStateName(volumeID string) string {
@@ -64,6 +73,7 @@ func (ns *NodeServer) writeMountState(vol *Volume) error {
 		ReadOnly:      vol.readOnly,
 		PublishPaths:  make(map[string]bool),
 		MountEndpoint: vol.mountEndpoint,
+		BootID:        bootIDFn(),
 	}
 	vol.publishPaths.Range(func(path, readOnly any) bool {
 		state.PublishPaths[path.(string)] = readOnly.(bool)
@@ -182,7 +192,7 @@ func (ns *NodeServer) restoreMountState(listMounts func() (map[string]string, er
 		stagingPath := filepath.Clean(state.StagingPath)
 		deadDevices := make(map[string]string)
 		for target, device := range state.DeadMountDevices {
-			if device != "" {
+			if device != "" && state.BootID == bootIDFn() {
 				deadDevices[filepath.Clean(target)] = device
 			}
 		}
