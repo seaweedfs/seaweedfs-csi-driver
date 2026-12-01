@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs-csi-driver/pkg/mountmanager"
@@ -46,10 +47,10 @@ type Volume struct {
 	// pod mounts that the monitor stopped but could not mount again.
 	// targetPath (string) -> "major:minor"
 	deadMountDevices sync.Map
-	// mountStateStale marks a record of deadMountDevices that the mount
-	// state does not hold yet, because saving it failed. The volume lock
-	// guards it.
-	mountStateStale bool
+	// mountStateStale marks a volume whose mount state on disk lags what it
+	// tracks: a record of deadMountDevices not saved yet, or a save that
+	// failed. The health monitor saves it again until a save succeeds.
+	mountStateStale atomic.Bool
 	// stagingLost marks a volume restored while only its pod binds were
 	// mounted; it publishes again once recovery re-stages it.
 	stagingLost bool
