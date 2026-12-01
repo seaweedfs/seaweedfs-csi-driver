@@ -8,6 +8,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"k8s.io/mount-utils"
 )
 
 // logCapture collects what a logForwarder logs.
@@ -197,4 +199,28 @@ func TestWeedOutputWaitIsBounded(t *testing.T) {
 		t.Fatalf("Wait took %v, want about %v", took, weedOutputWaitDelay)
 	}
 	checkLines(t, stdout, []string{"[vol] stdout: started"})
+}
+
+// A weed that ignores SIGTERM and leaves something holding its output stops
+// once Wait gives up on the output, which is weedOutputWaitDelay after the kill.
+func TestStopCoversTheOutputWaitDelayAfterKill(t *testing.T) {
+	restore := withFakeMounter("", mount.NewFakeMounter(nil), func(string) error { return nil })
+	cmd, output := newWeedCommand("sh", []string{"-c", "trap '' TERM; echo ready; sleep 9 & sleep 9"}, "vol")
+	outCap := &logCapture{}
+	output[0].logf, output[1].logf = outCap.logf, outCap.logf
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	p := &weedMountProcess{cmd: cmd, target: t.TempDir(), output: output, exited: make(chan struct{}), done: make(chan struct{})}
+	go p.wait()
+	t.Cleanup(func() {
+		<-p.done
+		restore()
+	})
+	for len(outCap.get()) == 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := p.stop(); err != nil {
+		t.Fatalf("stop: %v", err)
+	}
 }
