@@ -295,8 +295,16 @@ func (ns *NodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublis
 	if recorded, ok := vol.publishPaths.Load(targetPath); ok && recorded.(bool) != req.GetReadonly() {
 		return nil, status.Errorf(codes.AlreadyExists, "volume %s is published at %s with readonly=%v", volumeID, targetPath, recorded)
 	}
-	if _, err := ns.publish(vol, stagingTargetPath, targetPath, req.GetReadonly()); err != nil {
+	source, err := ns.publish(vol, stagingTargetPath, targetPath, req.GetReadonly())
+	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
+	}
+	// A repair that had not finished left the pod's containers with the dead
+	// mount it recorded. They get this mount now: the monitor would not, as
+	// the path is healthy again.
+	if device, pending := vol.deadMountDevices.Load(targetPath); pending {
+		replaceDeadContainerMounts(targetPath, source, device.(string), req.GetReadonly())
+		vol.deadMountDevices.Delete(targetPath)
 	}
 	vol.AddPublishPath(targetPath, req.GetReadonly())
 	if err := ns.saveMountState(vol); err != nil {

@@ -576,3 +576,59 @@ func TestMonitorSavesMountStateAfterFailedSaveOfFinishedRepair(t *testing.T) {
 		t.Errorf("restored device %v of a finished repair", device)
 	}
 }
+
+// Kubelet can publish a path again before the monitor repairs it, for one
+// after a node plugin restart. The pod's containers still show the dead mount
+// that the repair recorded: the publish replaces it there and drops the
+// record.
+func TestPublishReplacesDeadContainerMountOfPendingRepair(t *testing.T) {
+	ctx := context.Background()
+	stage, stateDir, mounts := stagedThrough(t, "unix:///tmp/old-mount-service.sock")
+	mounter := &fakeMounter{}
+	ns := restartNodeServer(t, stateDir, currentEndpoint, stage, mounter)
+	ns.mountedFn = func(string, string) (bool, error) { return false, nil }
+	ns.fuseMountsFn = fakeFuseMounts(mounts, map[string]string{stage: "0:12"})
+	target := filepath.Join(t.TempDir(), "target")
+	if _, err := ns.NodePublishVolume(ctx, publishRequest(stage, target)); err != nil {
+		t.Fatalf("publish: %v", err)
+	}
+	if err := os.MkdirAll(target, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	calls := recordRemounts(t)
+
+	// The pod mount (0:31) dies. The repair stops it but cannot mount again.
+	origMountPoint, origStatfs := isLikelyNotMountPointFn, statfsFn
+	isLikelyNotMountPointFn = func(string) (bool, error) { return false, nil }
+	statfsFn = func(string) error { return syscall.ENOTCONN }
+	t.Cleanup(func() { isLikelyNotMountPointFn, statfsFn = origMountPoint, origStatfs })
+	ns.isHealthyFn = func(path string) bool { return path != target }
+	mounter.mountErr = errors.New("the mount service is busy")
+	ns.retryPublishPaths(stagedVolumeID)
+
+	// The node plugin restarts, and kubelet publishes the path again before
+	// the monitor gets to it.
+	restarted := restartNodeServer(t, stateDir, currentEndpoint, stage, &fakeMounter{})
+	restarted.mountedFn = func(string, string) (bool, error) { return false, nil }
+	restarted.fuseMountsFn = func() (map[string]string, error) { return map[string]string{stage: "0:12"}, nil }
+	isLikelyNotMountPointFn = func(string) (bool, error) { return true, nil }
+	if _, err := restarted.NodePublishVolume(ctx, publishRequest(stage, target)); err != nil {
+		t.Fatalf("publish after the restart: %v", err)
+	}
+	if want := []remountCall{{path: target, source: target, device: "0:31"}}; !slices.Equal(*calls, want) {
+		t.Fatalf("the publish replaced in the containers %+v, want %+v", *calls, want)
+	}
+
+	// The repair has finished: a sweep of the healthy path replaces nothing
+	// more, and a restart restores no record.
+	restarted.isHealthyFn = func(string) bool { return true }
+	restarted.performVolumeHealthCheck(stagedVolumeID)
+	if len(*calls) != 1 {
+		t.Errorf("replaced in the containers %+v, want only the replacement of the publish", *calls)
+	}
+	again := restartNodeServer(t, stateDir, currentEndpoint, stage, &fakeMounter{}, target)
+	tracked, _ := again.volumes.Load(stagedVolumeID)
+	if device, pending := tracked.(*Volume).deadMountDevices.Load(target); pending {
+		t.Errorf("restored device %v of a repair that the publish finished", device)
+	}
+}
