@@ -425,6 +425,45 @@ func TestMountStateKeepsDeadMountDeviceAfterQuotaCleanupRemovedTarget(t *testing
 	}
 }
 
+// After a node reboot no container shows the dead mount of an unfinished
+// repair, and nothing is mounted: the record does not bring the volume back.
+func TestMountStateDropsDeadMountDeviceAfterReboot(t *testing.T) {
+	ctx := context.Background()
+	origBootID := bootIDFn
+	bootIDFn = func() string { return "boot-1" }
+	t.Cleanup(func() { bootIDFn = origBootID })
+	endpoint, _ := startFakeMountService(t)
+	stage, stateDir, mounts := stagedThrough(t, "unix:///tmp/old-mount-service.sock")
+	ns := restartNodeServer(t, stateDir, endpoint, stage, &fakeMounter{})
+	ns.mountedFn = func(string, string) (bool, error) { return false, nil }
+	ns.fuseMountsFn = fakeFuseMounts(mounts, map[string]string{stage: "0:12"})
+	target := filepath.Join(t.TempDir(), "mount")
+	if _, err := ns.NodePublishVolume(ctx, publishRequest(stage, target)); err != nil {
+		t.Fatalf("publish: %v", err)
+	}
+	if err := os.MkdirAll(target, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	recordRemounts(t)
+	origMountPoint := isLikelyNotMountPointFn
+	isLikelyNotMountPointFn = func(string) (bool, error) { return true, nil }
+	t.Cleanup(func() { isLikelyNotMountPointFn = origMountPoint })
+	ns.isHealthyFn = func(path string) bool { return path != target && path != stage }
+	ns.capacityFn = func(string) (int64, error) { return 1 << 30, nil }
+	ns.retryPublishPaths(stagedVolumeID)
+
+	bootIDFn = func() string { return "boot-2" }
+	rebooted := newTestNodeServer(t, &fakeMounter{})
+	rebooted.Driver.MountStateDir = stateDir
+	rebooted.Driver.mountEndpoint = endpoint
+	if err := rebooted.restoreMountState(func() (map[string]string, error) { return map[string]string{}, nil }); err != nil {
+		t.Fatalf("restore after reboot: %v", err)
+	}
+	if _, ok := rebooted.volumes.Load(stagedVolumeID); ok {
+		t.Errorf("the volume was restored after a reboot from the dead mount record alone")
+	}
+}
+
 // A save of the mount state that fails is tried again by a later sweep,
 // although the device it holds has not changed since.
 func TestMonitorRetriesFailedSaveOfDeadMountDevice(t *testing.T) {
