@@ -204,7 +204,7 @@ func TestWeedOutputWaitIsBounded(t *testing.T) {
 // A weed that ignores SIGTERM and leaves something holding its output stops
 // once Wait gives up on the output, which is weedOutputWaitDelay after the kill.
 func TestStopCoversTheOutputWaitDelayAfterKill(t *testing.T) {
-	restore := withFakeMounter("", mount.NewFakeMounter(nil), func(string) error { return nil })
+	t.Cleanup(withFakeMounter("", mount.NewFakeMounter(nil), func(string) error { return nil }))
 	cmd, output := newWeedCommand("sh", []string{"-c", "trap '' TERM; echo ready; sleep 9 & sleep 9"}, "vol")
 	outCap := &logCapture{}
 	output[0].logf, output[1].logf = outCap.logf, outCap.logf
@@ -213,10 +213,7 @@ func TestStopCoversTheOutputWaitDelayAfterKill(t *testing.T) {
 	}
 	p := &weedMountProcess{cmd: cmd, target: t.TempDir(), output: output, exited: make(chan struct{}), done: make(chan struct{})}
 	go p.wait()
-	t.Cleanup(func() {
-		<-p.done
-		restore()
-	})
+	t.Cleanup(func() { <-p.done })
 	for len(outCap.get()) == 0 {
 		time.Sleep(10 * time.Millisecond)
 	}
