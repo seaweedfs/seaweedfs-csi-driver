@@ -193,9 +193,16 @@ func cleanupStaleStagingPath(stagingPath string) error {
 	// FUSE mount is still alive (EBUSY because pods or bind mounts still
 	// pin it), and silently dropping the error is what lets the
 	// post-unmount RemoveAll below recurse into a live mount.
-	unmountErr := mountutil.Unmount(stagingPath)
-	if unmountErr != nil {
-		glog.Warningf("unmount staging path %s failed: %v", stagingPath, unmountErr)
+	//
+	// A staging path that is only a directory has nothing to unmount, and
+	// umount would just fail with EINVAL there. Any other state, a mount, a
+	// dead FUSE mount or one that cannot be checked, is unmounted.
+	var unmountErr error
+	if isMnt, err := mountutil.IsMountPoint(stagingPath); err != nil || isMnt {
+		unmountErr = mountutil.Unmount(stagingPath)
+		if unmountErr != nil {
+			glog.Warningf("unmount staging path %s failed: %v", stagingPath, unmountErr)
+		}
 	}
 
 	// Use Lstat so a leftover dangling symlink at stagingPath is still
