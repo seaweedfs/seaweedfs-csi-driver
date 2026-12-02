@@ -143,6 +143,24 @@ func (ns *NodeServer) NodeStageVolume(ctx context.Context, req *csi.NodeStageVol
 
 	// The volume has been staged and is in memory cache.
 	if volume, ok := ns.volumes.Load(volumeID); ok {
+		// The record can outlive its staging mount: an unstage whose weed
+		// mount did not stop in time keeps it, and so does a weed mount that
+		// died. Answering "staged" then lets kubelet publish the bare staging
+		// directory, and the pod starts on an empty volume before the health
+		// monitor repairs it. Replace the mount first, as the monitor would;
+		// until that works, fail the stage so kubelet retries it.
+		if vol := volume.(*Volume); vol.StagedPath != "" && filepath.Clean(vol.StagedPath) == stagingTargetPath && !ns.checkHealth(stagingTargetPath) {
+			glog.Warningf("volume %s is recorded as staged at %s, but its staging mount is not healthy; replacing it", volumeID, stagingTargetPath)
+			if vol.volContext == nil {
+				// rebuilt from an existing mount after a restart
+				vol.volContext = cloneVolumeContext(req.GetVolumeContext())
+				vol.readOnly = isVolumeReadOnly(req)
+			}
+			if !ns.replaceDeadStaging(volumeID, vol) {
+				return nil, status.Errorf(codes.Internal, "volume %s is recorded as staged at %s, but its staging mount is not healthy and could not be replaced yet", volumeID, stagingTargetPath)
+			}
+			volume, _ = ns.volumes.Load(volumeID)
+		}
 		if err := ns.saveMountState(volume.(*Volume)); err != nil {
 			return nil, status.Errorf(codes.Internal, "saving mount state: %v", err)
 		}

@@ -389,6 +389,16 @@ func (ns *NodeServer) recoverVolume(volumeID string) {
 		return
 	}
 
+	ns.replaceDeadStaging(volumeID, vol)
+}
+
+// replaceDeadStaging replaces the unhealthy staging mount of vol with a fresh
+// one and binds the volume's publish paths to it again. The caller holds the
+// volume's mutex, has found the staging mount unhealthy, and vol has its
+// volume context. It reports whether the volume has a fresh staging mount
+// now, even if some publish paths are left for retryPublishPaths; when it
+// does not, vol is left as it was for a later attempt.
+func (ns *NodeServer) replaceDeadStaging(volumeID string, vol *Volume) bool {
 	stagingPath := vol.StagedPath
 
 	// Collect publish paths before recovery
@@ -447,7 +457,7 @@ func (ns *NodeServer) recoverVolume(volumeID string) {
 	if vol.adopted {
 		if notMnt, err := isLikelyNotMountPointFn(stagingPath); err == nil && !notMnt && !isDeadMount(stagingPath) {
 			glog.Errorf("health monitor: refusing to stop the adopted mount of volume %s at %s — its daemon still answers; aborting recovery", volumeID, stagingPath)
-			return
+			return false
 		}
 	}
 	if vol.unmounter != nil {
@@ -456,7 +466,7 @@ func (ns *NodeServer) recoverVolume(volumeID string) {
 			// manager still considers mounted risks deleting user data
 			// through a live FUSE.
 			glog.Errorf("health monitor: unmount via mount manager failed for volume %s, aborting recovery: %v", volumeID, err)
-			return
+			return false
 		}
 		// The mount was detached; an in-flight probe's result describes
 		// the old mount and must not be reused for its replacement.
@@ -473,12 +483,12 @@ func (ns *NodeServer) recoverVolume(volumeID string) {
 		// I/O, so detaching it before cleanup cannot delete remote data.
 		if !isDeadMount(stagingPath) {
 			glog.Errorf("health monitor: refusing to clean up staging path %s for volume %s — still a mount point; aborting recovery to avoid data deletion", stagingPath, volumeID)
-			return
+			return false
 		}
 		glog.Warningf("health monitor: staging mount for volume %s at %s is dead; detaching it before cleanup", volumeID, stagingPath)
 		if err := lazyUnmount(stagingPath); err != nil {
 			glog.Errorf("health monitor: detaching dead staging mount %s for volume %s failed: %v; aborting recovery", stagingPath, volumeID, err)
-			return
+			return false
 		}
 		resetStatfsProbe(stagingPath)
 	}
@@ -486,14 +496,14 @@ func (ns *NodeServer) recoverVolume(volumeID string) {
 	// Step 2: Clean up stale staging path
 	if err := ns.cleanupStagingFn(stagingPath); err != nil {
 		glog.Errorf("health monitor: failed to cleanup stale staging for volume %s: %v", volumeID, err)
-		return
+		return false
 	}
 
 	// Step 3: Re-stage with a fresh FUSE mount.
 	newVol, err := ns.stageNewVolume(volumeID, stagingPath, vol.volContext, vol.readOnly)
 	if err != nil {
 		glog.Errorf("health monitor: failed to re-stage volume %s: %v", volumeID, err)
-		return
+		return false
 	}
 
 	// Step 4: Tear down stale publish binds. Volume.Publish short-circuits
@@ -562,8 +572,9 @@ func (ns *NodeServer) recoverVolume(volumeID string) {
 
 	if len(failed) > 0 {
 		glog.Warningf("health monitor: volume %s recovered with %d publish path failure(s); retryPublishPaths will retry on the next sweep", volumeID, len(failed))
-		return
+		return true
 	}
 
 	glog.Infof("health monitor: volume %s successfully recovered", volumeID)
+	return true
 }
