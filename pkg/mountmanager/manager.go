@@ -493,14 +493,30 @@ func (p *weedMountProcess) wait() {
 
 	// Brief delay to allow FUSE cleanup and pending I/O to complete before unmounting
 	time.Sleep(100 * time.Millisecond)
-	if err := kubeMounter.Unmount(p.target); err != nil {
-		glog.Warningf("umount %s after weed mount exit failed: %v; trying lazy unmount", p.target, err)
-		if lazyErr := lazyUnmount(p.target); lazyErr != nil {
-			glog.Warningf("lazy unmount %s after weed mount exit failed: %v", p.target, lazyErr)
-		}
-	}
+	unmountAfterExit(p.target)
 
 	close(p.done)
+}
+
+// unmountAfterExit unmounts the target of a weed mount that has exited. A
+// weed mount that stops normally unmounts its target itself; umount of a path
+// that is no longer a mount point only fails with EINVAL, so such a target is
+// left alone. A target that is still mounted, or whose FUSE connection died
+// with the process, is unmounted, lazily if a regular unmount fails.
+func unmountAfterExit(target string) {
+	notMnt, err := kubeMounter.IsLikelyNotMountPoint(target)
+	if err == nil && notMnt {
+		return
+	}
+	if err != nil && os.IsNotExist(err) {
+		return
+	}
+	if err := kubeMounter.Unmount(target); err != nil {
+		glog.Warningf("umount %s after weed mount exit failed: %v; trying lazy unmount", target, err)
+		if lazyErr := lazyUnmount(target); lazyErr != nil {
+			glog.Warningf("lazy unmount %s after weed mount exit failed: %v", target, lazyErr)
+		}
+	}
 }
 
 func (p *weedMountProcess) stop() error {
