@@ -2,6 +2,7 @@ package mountmanager
 
 import (
 	"errors"
+	"path/filepath"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -24,26 +25,36 @@ func waitForExitedWeedMount(t *testing.T, target string) {
 // TestWeedMountExitLeavesAnUnmountedTargetAlone checks that the target of a
 // weed mount that unmounted it while stopping is not unmounted again: umount
 // only fails with EINVAL there, and the fallback after it logs two warnings
-// for every normal stop.
+// for every normal stop. A target that is gone is left alone too.
 func TestWeedMountExitLeavesAnUnmountedTargetAlone(t *testing.T) {
-	target := t.TempDir()
-	fake := mount.NewFakeMounter(nil)
-	var lazyCalls int32
-	restore := withFakeMounter(target, fake, func(string) error {
-		atomic.AddInt32(&lazyCalls, 1)
-		return nil
-	})
-	defer restore()
+	for _, tc := range []struct {
+		name   string
+		target func(t *testing.T) string
+	}{
+		{name: "unmounted directory", target: func(t *testing.T) string { return t.TempDir() }},
+		{name: "missing target", target: func(t *testing.T) string { return filepath.Join(t.TempDir(), "gone") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			target := tc.target(t)
+			fake := mount.NewFakeMounter(nil)
+			var lazyCalls int32
+			restore := withFakeMounter(target, fake, func(string) error {
+				atomic.AddInt32(&lazyCalls, 1)
+				return nil
+			})
+			defer restore()
 
-	waitForExitedWeedMount(t, target)
+			waitForExitedWeedMount(t, target)
 
-	for _, a := range fake.GetLog() {
-		if a.Action == mount.FakeActionUnmount {
-			t.Fatalf("unmounted %s, which was no longer a mount point", a.Target)
-		}
-	}
-	if n := atomic.LoadInt32(&lazyCalls); n != 0 {
-		t.Fatalf("lazy unmount called %d times for a target that was no longer a mount point", n)
+			for _, a := range fake.GetLog() {
+				if a.Action == mount.FakeActionUnmount {
+					t.Fatalf("unmounted %s, which was no longer a mount point", a.Target)
+				}
+			}
+			if n := atomic.LoadInt32(&lazyCalls); n != 0 {
+				t.Fatalf("lazy unmount called %d times for a target that was no longer a mount point", n)
+			}
+		})
 	}
 }
 
