@@ -11,23 +11,27 @@ import (
 
 // TestCleanupStaleStagingPathUnmountsOnlyAMount checks that a stale staging
 // path is unmounted before it is removed when it still is a mount, alive or
-// dead, and that a plain directory is removed without an umount, which would
-// only fail with EINVAL there and log a warning.
+// dead, and that a plain directory is removed, and a missing path left alone,
+// without an umount, which would only fail there and log a warning.
 func TestCleanupStaleStagingPathUnmountsOnlyAMount(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
+		missing     bool
 		mounted     bool
 		checkErr    error
 		wantUnmount bool
 	}{
 		{name: "plain directory"},
+		{name: "missing path", missing: true},
 		{name: "mounted", mounted: true, wantUnmount: true},
 		{name: "dead FUSE mount", mounted: true, checkErr: syscall.ENOTCONN, wantUnmount: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stagingPath := filepath.Join(resolvedTempDir(t), "globalmount")
-			if err := os.MkdirAll(stagingPath, 0o755); err != nil {
-				t.Fatalf("mkdir: %v", err)
+			if !tc.missing {
+				if err := os.MkdirAll(stagingPath, 0o755); err != nil {
+					t.Fatalf("mkdir: %v", err)
+				}
 			}
 			origMountutil := mountutil
 			defer func() { mountutil = origMountutil }()
