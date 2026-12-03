@@ -334,7 +334,8 @@ func (ns *NodeServer) retryPublishPaths(volumeID string) {
 }
 
 // remountInContainersFn replaces the dead mount of a device in the
-// containers of a pod. Overridable in tests.
+// containers of a pod and returns how many it could not replace.
+// Overridable in tests.
 var remountInContainersFn = remountInContainers
 
 // containerDevice returns the device of the mount that the containers of
@@ -362,7 +363,9 @@ func replaceDeadContainerMounts(path, source, oldDevice string, readOnly bool) {
 		glog.Warningf("health monitor: the device of the mount that the containers at %s were given is not known; if it is dead, they keep it until their pod restarts", path)
 		return
 	}
-	remountInContainersFn(path, source, oldDevice, readOnly)
+	if unreplaced := remountInContainersFn(path, source, oldDevice, readOnly); unreplaced > 0 {
+		glog.Warningf("health monitor: %d container mount(s) of the pod at %s still show the dead mount and could not be replaced; the pod must be restarted", unreplaced, path)
+	}
 }
 
 func (ns *NodeServer) recoverVolume(volumeID string) {
@@ -558,20 +561,28 @@ func (ns *NodeServer) replaceDeadStaging(volumeID string, vol *Volume) bool {
 	// automatic retry: hasUnhealthyPublishPath only sees the (now
 	// healthy) host bind, so containers stay broken until pod restart.
 	unknownDevice := false
+	unreplaced := 0
 	for _, p := range recovered {
 		device := containerDevice(p.path)
 		if device == "" {
 			unknownDevice = true
 			continue
 		}
-		remountInContainersFn(p.path, stagingPath, device, p.readOnly)
+		unreplaced += remountInContainersFn(p.path, stagingPath, device, p.readOnly)
 	}
 	if unknownDevice {
 		glog.Errorf("health monitor: container-side remount for volume %s could not run — no device captured for the old FUSE mount; affected pods will need to be restarted manually because hasUnhealthyPublishPath only sees the (now healthy) host bind", volumeID)
 	}
+	// Nothing retries these either: the host binds are healthy again.
+	if unreplaced > 0 {
+		glog.Warningf("health monitor: volume %s recovered on the node, but %d container mount(s) still show the dead mount and could not be replaced; their pods must be restarted", volumeID, unreplaced)
+	}
 
 	if len(failed) > 0 {
 		glog.Warningf("health monitor: volume %s recovered with %d publish path failure(s); retryPublishPaths will retry on the next sweep", volumeID, len(failed))
+		return true
+	}
+	if unknownDevice || unreplaced > 0 {
 		return true
 	}
 
