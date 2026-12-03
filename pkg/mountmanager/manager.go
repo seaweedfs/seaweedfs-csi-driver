@@ -423,6 +423,9 @@ type weedMountProcess struct {
 	// detect that the weed mount process is gone without waiting for
 	// the post-exit FUSE unmount step.
 	exited chan struct{}
+	// exitErr is what cmd.Wait() returned. Read it only after exited is
+	// closed.
+	exitErr error
 	// done is closed after wait() finishes its full cleanup (including
 	// the kubeMounter.Unmount of the target).
 	done chan struct{}
@@ -465,7 +468,7 @@ func startWeedMountProcess(command string, args []string, target string, volumeI
 
 	go process.wait()
 
-	if err := waitForMount(target, 10*time.Second); err != nil {
+	if err := waitForMount(target, 10*time.Second, process); err != nil {
 		if stopErr := process.stop(); stopErr != nil {
 			glog.Warningf("[%s] failed to stop mount process after mount wait failure: %v", volumeID, stopErr)
 		}
@@ -477,6 +480,7 @@ func startWeedMountProcess(command string, args []string, target string, volumeI
 
 func (p *weedMountProcess) wait() {
 	err := p.cmd.Wait()
+	p.exitErr = err
 	// Wait has copied all of the output; log a last line that had no newline.
 	for _, f := range p.output {
 		f.flush()
@@ -520,8 +524,13 @@ func unmountAfterExit(target string) {
 }
 
 func (p *weedMountProcess) stop() error {
-	if err := p.cmd.Process.Signal(syscall.SIGTERM); err != nil {
-		glog.Warningf("sending SIGTERM to weed mount failed: %v", err)
+	select {
+	case <-p.exited:
+		// Nothing left to signal; wait() finishes the cleanup.
+	default:
+		if err := p.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+			glog.Warningf("sending SIGTERM to weed mount failed: %v", err)
+		}
 	}
 
 	select {
@@ -542,7 +551,9 @@ func (p *weedMountProcess) stop() error {
 	}
 }
 
-func waitForMount(path string, timeout time.Duration) error {
+// waitForMount waits until path is a mount point. It gives up when the
+// weed mount process exits first, as nothing would mount path then.
+func waitForMount(path string, timeout time.Duration, process *weedMountProcess) error {
 	var elapsed time.Duration
 	interval := 10 * time.Millisecond
 
@@ -555,7 +566,14 @@ func waitForMount(path string, timeout time.Duration) error {
 			return nil
 		}
 
-		time.Sleep(interval)
+		select {
+		case <-process.exited:
+			if process.exitErr != nil {
+				return fmt.Errorf("weed mount exited before %s was mounted: %w", path, process.exitErr)
+			}
+			return fmt.Errorf("weed mount exited before %s was mounted", path)
+		case <-time.After(interval):
+		}
 		elapsed += interval
 		if elapsed >= timeout {
 			return errors.New("timeout waiting for mount")
