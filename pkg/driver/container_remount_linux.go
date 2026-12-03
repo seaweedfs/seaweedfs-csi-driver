@@ -42,7 +42,7 @@ import (
 // for another volume.
 //
 // It returns how many dead container mounts of oldDevice it found but could
-// not replace. Their containers keep the dead mount until their pod restarts.
+// not replace. Their pods must be restarted to get the volume back.
 func remountInContainers(publishPath, stagingPath, oldDevice string, readOnly bool) (unreplaced int) {
 	podUID := extractPodUID(publishPath)
 	if podUID == "" {
