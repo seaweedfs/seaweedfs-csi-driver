@@ -364,7 +364,7 @@ func replaceDeadContainerMounts(path, source, oldDevice string, readOnly bool) {
 		return
 	}
 	if unreplaced := remountInContainersFn(path, source, oldDevice, readOnly); unreplaced > 0 {
-		glog.Warningf("health monitor: %d container mount(s) of the pod at %s still show the dead mount and could not be replaced; the pod must be restarted", unreplaced, path)
+		glog.Warningf("health monitor: %d container mount(s) of the pod at %s could not be replaced; the pod must be restarted", unreplaced, path)
 	}
 }
 
@@ -575,7 +575,7 @@ func (ns *NodeServer) replaceDeadStaging(volumeID string, vol *Volume) bool {
 	}
 	// Nothing retries these either: the host binds are healthy again.
 	if unreplaced > 0 {
-		glog.Warningf("health monitor: volume %s recovered on the node, but %d container mount(s) still show the dead mount and could not be replaced; their pods must be restarted", volumeID, unreplaced)
+		glog.Warningf("health monitor: volume %s recovered on the node, but %d container mount(s) could not be replaced; their pods must be restarted", volumeID, unreplaced)
 	}
 
 	if len(failed) > 0 {

@@ -19,8 +19,8 @@ const recoveryLogEnv = "SWK_RECOVERY_LOG"
 // TestRecoveryLogsContainerMountsItCouldNotReplace checks the end of a
 // recovery of a dead staging mount bound at two pods. When the containers
 // of both pods keep the dead mount, the recovery says how many container
-// mounts still show it and does not claim success. Nor does it when the
-// device of the dead mount is not known. Each recovery runs in a child
+// mounts it could not replace and does not claim success. Nor does it when
+// the device of the dead mount is not known. Each recovery runs in a child
 // process, whose log is read whole.
 func TestRecoveryLogsContainerMountsItCouldNotReplace(t *testing.T) {
 	if mode := os.Getenv(recoveryLogEnv); mode != "" {
@@ -31,8 +31,8 @@ func TestRecoveryLogsContainerMountsItCouldNotReplace(t *testing.T) {
 	for _, tc := range []struct {
 		mode, want, notWant string
 	}{
-		{"replaced", success, "still show the dead mount"},
-		{"unreplaced", "volume " + stagedVolumeID + " recovered on the node, but 2 container mount(s) still show the dead mount", success},
+		{"replaced", success, "could not be replaced"},
+		{"unreplaced", "volume " + stagedVolumeID + " recovered on the node, but 2 container mount(s) could not be replaced", success},
 		{"unknown device", "container-side remount for volume " + stagedVolumeID + " could not run", success},
 	} {
 		t.Run(tc.mode, func(t *testing.T) {
