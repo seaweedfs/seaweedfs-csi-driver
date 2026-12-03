@@ -2,8 +2,10 @@ package driver
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -38,26 +40,33 @@ import (
 // dead: the kernel gives a device number out again once no mount of the
 // filesystem that had it is left, so such a mount was made later, maybe
 // for another volume.
-func remountInContainers(publishPath, stagingPath, oldDevice string, readOnly bool) {
+//
+// It returns how many dead container mounts of oldDevice it found but could
+// not replace. Their containers keep the dead mount until their pod restarts.
+func remountInContainers(publishPath, stagingPath, oldDevice string, readOnly bool) (unreplaced int) {
 	podUID := extractPodUID(publishPath)
 	if podUID == "" {
 		glog.V(4).Infof("container remount: could not extract pod UID from %s", publishPath)
-		return
+		return 0
 	}
 
 	pids, err := findContainerPIDsForPod(podUID)
 	if err != nil {
 		glog.V(4).Infof("container remount: could not find container PIDs for pod %s: %v (hostPID may not be enabled)", podUID, err)
-		return
+		return 0
 	}
 	if len(pids) == 0 {
 		glog.V(4).Infof("container remount: no container PIDs found for pod %s", podUID)
-		return
+		return 0
 	}
 
 	for _, pid := range pids {
 		mounts, err := findContainerMountsByDevice(pid, oldDevice)
-		if err != nil || len(mounts) == 0 {
+		if err != nil {
+			// A process that exited since it was listed has no mounts left.
+			if !errors.Is(err, fs.ErrNotExist) {
+				glog.Warningf("container remount: could not read the mounts of container PID %d (pod %s): %v", pid, podUID, err)
+			}
 			continue
 		}
 
@@ -69,11 +78,13 @@ func remountInContainers(publishPath, stagingPath, oldDevice string, readOnly bo
 			glog.Infof("container remount: fixing stale mount %s (subPath %q) in container PID %d (pod %s)", m.mountpoint, m.root, pid, podUID)
 			if err := remountViaSetns(pid, m.mountpoint, stagingPath, m.root, readOnly); err != nil {
 				glog.Warningf("container remount: failed to remount %s in PID %d: %v", m.mountpoint, pid, err)
+				unreplaced++
 			} else {
 				glog.Infof("container remount: successfully remounted %s in PID %d", m.mountpoint, pid)
 			}
 		}
 	}
+	return unreplaced
 }
 
 // containerMountDeadFn reports whether the mount at mountpoint in the mount

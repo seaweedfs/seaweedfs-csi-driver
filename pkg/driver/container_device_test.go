@@ -28,8 +28,9 @@ func recordRemounts(t *testing.T) *[]remountCall {
 	t.Helper()
 	var calls []remountCall
 	original := remountInContainersFn
-	remountInContainersFn = func(path, source, device string, readOnly bool) {
+	remountInContainersFn = func(path, source, device string, readOnly bool) int {
 		calls = append(calls, remountCall{path, source, device, readOnly})
+		return 0
 	}
 	t.Cleanup(func() { remountInContainersFn = original })
 	return &calls

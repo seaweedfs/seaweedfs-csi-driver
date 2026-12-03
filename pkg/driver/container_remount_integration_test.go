@@ -501,7 +501,9 @@ func TestIntegrationRemountInContainersReplacesOnlyItsDeadMount(t *testing.T) {
 		return filepath.Join(root, "pods", podUID, "volumes", "kubernetes.io~csi", volume, "mount")
 	}
 
-	remountInContainers(publishPath("a"), hostA, devA, false)
+	if unreplaced := remountInContainers(publishPath("a"), hostA, devA, false); unreplaced != 0 {
+		t.Errorf("remountInContainers for a = %d, want 0 mounts it could not replace", unreplaced)
+	}
 	if got, err := os.ReadFile(fmt.Sprintf("/proc/%d/root%s/marker", pid, ctrA)); err != nil || string(got) != "new mount of a" {
 		t.Errorf("a in the container shows %q (%v), want the new mount", got, err)
 	}
@@ -513,8 +515,53 @@ func TestIntegrationRemountInContainersReplacesOnlyItsDeadMount(t *testing.T) {
 		t.Errorf("statfs of b in the container = %v, want ENOTCONN", err)
 	}
 
-	remountInContainers(publishPath("c"), hostA, devC, false)
+	if unreplaced := remountInContainers(publishPath("c"), hostA, devC, false); unreplaced != 0 {
+		t.Errorf("remountInContainers for c = %d, want 0: a mount that is not dead is not one to replace", unreplaced)
+	}
 	if device := mountDevices(t, pid)[ctrC]; device != devC {
 		t.Errorf("c in the container has device %s, want %s: a mount that is not dead was replaced", device, devC)
+	}
+}
+
+// TestIntegrationRemountInContainersCountsDeadMountsItCannotReplace gives a
+// container of a pod a FUSE mount that dies. When its replacement fails at
+// open_tree, as it does on a kernel without open_tree, remountInContainers
+// counts the container mount it found dead and could not replace, and the
+// container keeps the dead mount.
+func TestIntegrationRemountInContainersCountsDeadMountsItCannotReplace(t *testing.T) {
+	skipIfNotRoot(t)
+	originalTimeout := statfsProbeTimeout
+	statfsProbeTimeout = 500 * time.Millisecond
+	t.Cleanup(func() { statfsProbeTimeout = originalTimeout })
+
+	root := t.TempDir()
+	host, ctr := filepath.Join(root, "host"), filepath.Join(root, "ctr")
+	for _, dir := range []string{host, ctr} {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dev, abort := fuseWithoutDaemon(t, host)
+	podUID := fmt.Sprintf("5eed0001-0000-4000-8000-%012d", os.Getpid())
+	pid := startContainer(t, podUID, [][2]string{{host, ctr}})
+	abort()
+	publishPath := filepath.Join(root, "pods", podUID, "volumes", "kubernetes.io~csi", "pv", "mount")
+
+	// The container's mount namespace is a copy of the node's, so it has the
+	// dead mount at host as well as at ctr; a container that a runtime
+	// starts has only the bind. Each is a dead mount it could not replace.
+	dead := []string{host, ctr}
+	if unreplaced := remountInContainers(publishPath, filepath.Join(root, "no-staging"), dev, false); unreplaced != len(dead) {
+		t.Errorf("remountInContainers = %d, want %d mounts it could not replace", unreplaced, len(dead))
+	}
+	devices := mountDevices(t, pid)
+	for _, path := range dead {
+		if devices[path] != dev {
+			t.Errorf("the container has device %s at %s, want the dead mount's %s", devices[path], path, dev)
+		}
+		var stat unix.Statfs_t
+		if err := unix.Statfs(fmt.Sprintf("/proc/%d/root%s", pid, path), &stat); !errors.Is(err, syscall.ENOTCONN) {
+			t.Errorf("statfs of %s in the container = %v, want ENOTCONN", path, err)
+		}
 	}
 }
