@@ -123,7 +123,7 @@ func withSleepProcesses(t *testing.T) *atomic.Int32 {
 	var started atomic.Int32
 	var mu sync.Mutex
 	var processes []*weedMountProcess
-	startWeedMount = func(_ string, _ []string, target string, _ string) (*weedMountProcess, error) {
+	startWeedMount = func(_ string, _ []string, target string, _ string, _ string) (*weedMountProcess, error) {
 		cmd := exec.Command("sleep", "60")
 		if err := cmd.Start(); err != nil {
 			return nil, err

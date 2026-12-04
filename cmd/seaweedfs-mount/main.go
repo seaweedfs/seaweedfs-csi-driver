@@ -49,6 +49,7 @@ func main() {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/mount", makePostHandler(manager.Mount))
+	mux.HandleFunc("/takeover", makePostHandler(manager.Takeover))
 	mux.HandleFunc("/unmount", makePostHandler(manager.Unmount))
 	mux.HandleFunc("/mounted", makePostHandler(manager.Mounted))
 
