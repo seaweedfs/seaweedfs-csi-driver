@@ -26,6 +26,20 @@ type Mounter interface {
 	MountForPod(target string) (Unmounter, error)
 }
 
+// takeoverMounter is a Mounter that can also move a live mount of another
+// mount service to the current one.
+type takeoverMounter interface {
+	Mounter
+	// Takeover is Mount for a target that is a live mount of another mount
+	// service: the weed mount of the current service takes it over.
+	Takeover(target string) (Unmounter, error)
+	// TakeoverForPod is MountForPod for the pod mount of another mount
+	// service at target.
+	TakeoverForPod(target string) (Unmounter, error)
+}
+
+var _ takeoverMounter = (*mountServiceMounter)(nil)
+
 type mountServiceMounter struct {
 	driver     *SeaweedFsDriver
 	volumeID   string
@@ -78,9 +92,51 @@ func podMountName(volumeID, target string) string {
 	return volumeID + "\x00" + filepath.Clean(target)
 }
 
+func (m *mountServiceMounter) Takeover(target string) (Unmounter, error) {
+	return m.takeover(target, m.volumeID)
+}
+
+func (m *mountServiceMounter) TakeoverForPod(target string) (Unmounter, error) {
+	return m.takeover(target, podMountName(m.volumeID, target))
+}
+
 // mount asks the mount service for a mount of the volume at target. The
 // mount's local socket and cache dir are named after name.
 func (m *mountServiceMounter) mount(target, name string) (Unmounter, error) {
+	req, err := m.mountRequest(target, name)
+	if err != nil {
+		return nil, err
+	}
+	if _, err = m.client.Mount(req); err != nil {
+		return nil, err
+	}
+	return m.unmounter(target), nil
+}
+
+// takeover asks the mount service to take over the live mount at target,
+// with the request that mount would send for a new mount of that name.
+func (m *mountServiceMounter) takeover(target, name string) (Unmounter, error) {
+	req, err := m.mountRequest(target, name)
+	if err != nil {
+		return nil, err
+	}
+	if _, err = m.client.Takeover(req); err != nil {
+		return nil, err
+	}
+	return m.unmounter(target), nil
+}
+
+func (m *mountServiceMounter) unmounter(target string) Unmounter {
+	return &mountServiceUnmounter{
+		client:     m.client,
+		volumeID:   m.volumeID,
+		targetPath: target,
+	}
+}
+
+// mountRequest builds the request for a mount of the volume at target. The
+// mount's local socket and cache dir are named after name.
+func (m *mountServiceMounter) mountRequest(target, name string) (*mountmanager.MountRequest, error) {
 	if target == "" {
 		return nil, fmt.Errorf("target path is required")
 	}
@@ -98,23 +154,12 @@ func (m *mountServiceMounter) mount(target, name string) (Unmounter, error) {
 		return nil, err
 	}
 
-	req := &mountmanager.MountRequest{
+	return &mountmanager.MountRequest{
 		VolumeID:    m.volumeID,
 		TargetPath:  target,
 		CacheDir:    cacheDir,
 		MountArgs:   args,
 		LocalSocket: localSocket,
-	}
-
-	_, err = m.client.Mount(req)
-	if err != nil {
-		return nil, err
-	}
-
-	return &mountServiceUnmounter{
-		client:     m.client,
-		volumeID:   m.volumeID,
-		targetPath: target,
 	}, nil
 }
 
