@@ -612,8 +612,11 @@ func TestPublishRestagesUnusedStagingOfAnotherService(t *testing.T) {
 		t.Fatalf("staged %d times, mounted for pods at %v and bound %v, want one staging mount bound at both targets",
 			mounter.mountCalls, mounter.podMounts, *binds)
 	}
-	if asked != 1 {
-		t.Errorf("asked the mount service %d times, want once: the new staging mount is its own", asked)
+	// Once whether the staging mount is another service's, once whether the
+	// current service holds it or takes it over before the restage; not
+	// again for the second pod: the new staging mount is its own.
+	if asked != 2 {
+		t.Errorf("asked the mount service %d times, want twice: the new staging mount is its own", asked)
 	}
 	if tracked, _ := ns.volumes.Load(stagedVolumeID); tracked.(*Volume).adopted {
 		t.Error("the staging mount that this node plugin made is tracked as an adopted one")

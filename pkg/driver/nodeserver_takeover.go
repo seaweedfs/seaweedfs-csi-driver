@@ -390,19 +390,28 @@ func (ns *NodeServer) takeoverVolume(id string) (held, moved bool) {
 	return held, false
 }
 
-// takeoverPendingAtCurrent reports whether the current mount service is still
-// taking over the mount of the volume at target.
-func (ns *NodeServer) takeoverPendingAtCurrent(volumeID, target string) (bool, error) {
-	if ns.takeoverPendingFn != nil {
-		return ns.takeoverPendingFn(volumeID, target)
+// currentStagingState asks the current mount service, with one question,
+// whether it holds the mount of the volume at target and whether it is still
+// taking it over.
+func (ns *NodeServer) currentStagingState(volumeID, target string) (held, pending bool, err error) {
+	if ns.mountedFn != nil || ns.takeoverPendingFn != nil {
+		if ns.mountedFn != nil {
+			if held, err = ns.mountedFn(volumeID, target); err != nil {
+				return false, false, err
+			}
+		}
+		if ns.takeoverPendingFn != nil {
+			pending, err = ns.takeoverPendingFn(volumeID, target)
+		}
+		return held, pending, err
 	}
 	client, err := mountmanager.NewClient(ns.Driver.mountEndpoint)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	resp, err := client.Mounted(&mountmanager.MountedRequest{VolumeID: volumeID, TargetPath: target})
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
-	return resp.TakingOver, nil
+	return resp.Mounted, resp.TakingOver, nil
 }
