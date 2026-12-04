@@ -123,7 +123,16 @@ func (ns *NodeServer) takeOver(vol *Volume, target, localSocket string, build fu
 // the volume lock. It returns errTakeoverSkipped when it did not try, and the
 // reason when the takeover failed.
 func (ns *NodeServer) takeOverStaging(vol *Volume) error {
-	if !ns.takeoverEnabled() || vol.StagedPath == "" || !ns.stagedByOtherService(vol) || ns.inTakeoverBackoff(vol.VolumeId) || !ns.serviceHandsOver(vol.mountEndpoint) {
+	if !ns.takeoverEnabled() || vol.StagedPath == "" || !ns.stagedByOtherService(vol) {
+		return errTakeoverSkipped
+	}
+	return ns.takeOverStagingOfOther(vol)
+}
+
+// takeOverStagingOfOther is takeOverStaging for a staging mount that the
+// caller has found to be another service's.
+func (ns *NodeServer) takeOverStagingOfOther(vol *Volume) error {
+	if !ns.takeoverEnabled() || ns.inTakeoverBackoff(vol.VolumeId) || !ns.serviceHandsOver(vol.mountEndpoint) {
 		return errTakeoverSkipped
 	}
 	socket := GetLocalSocket(ns.Driver.volumeSocketDir, vol.VolumeId)
@@ -322,15 +331,15 @@ func (ns *NodeServer) takeoverVolume(id string) (held, moved bool) {
 	}
 	vol := tracked.(*Volume)
 	if vol.StagedPath != "" && vol.mountEndpoint != ns.Driver.mountEndpoint {
-		if _, err := ns.mountedByCurrentService(id, vol.StagedPath); err != nil {
-			// Who holds the mount is unknown until the current service
-			// answers: count it as still held.
+		// One question, whose answer decides: who holds the mount is unknown
+		// until the current service answers, and then it counts as held.
+		if mounted, err := ns.mountedByCurrentService(id, vol.StagedPath); err != nil {
 			held = true
 		} else {
 			before := vol.mountEndpoint
-			if ns.stagedByOtherService(vol) {
+			if ns.settleStagingOwner(vol, mounted) {
 				held = true
-				if ns.takeOverStaging(vol) == nil {
+				if ns.takeOverStagingOfOther(vol) == nil {
 					return true, true
 				}
 			} else if vol.mountEndpoint != before {
