@@ -653,3 +653,40 @@ func TestTakeoverLoopGoesByOneAnswerAboutTheStagingMount(t *testing.T) {
 		t.Fatalf("takeovers of %v, want the staging mount %s", got, stage)
 	}
 }
+
+// A takeover that timed out may finish before a publish gets to restage: the
+// current service holds the staging mount then. It is not stopped for a
+// restage; it is recorded for the current service and bound.
+func TestNoRestageOfAStagingMountTheCurrentServiceHoldsByNow(t *testing.T) {
+	ctx := context.Background()
+	oldEndpoint, oldUnmounts := startFakeMountService(t)
+	stage, stateDir, _ := stagedThrough(t, oldEndpoint)
+	mounter := &fakeMounter{}
+	ns := restartNodeServer(t, stateDir, currentEndpoint, stage, mounter)
+	calls := 0
+	// Not the current service's at the first question, its own afterwards.
+	ns.mountedFn = func(string, string) (bool, error) {
+		calls++
+		return calls > 1, nil
+	}
+	ns.fuseMountsFn = func() (map[string]string, error) {
+		return map[string]string{stage: "0:12"}, nil
+	}
+	binds := recordBinds(t, ns)
+
+	target := filepath.Join(t.TempDir(), "target")
+	if _, err := ns.NodePublishVolume(ctx, publishRequest(stage, target)); err != nil {
+		t.Fatalf("publish: %v", err)
+	}
+	select {
+	case req := <-oldUnmounts:
+		t.Fatalf("the staging mount was stopped for a restage although the current service holds it: %+v", req)
+	default:
+	}
+	if mounter.mountCalls != 0 || len(mounter.podMounts) != 0 || !slices.Equal(*binds, []string{target}) {
+		t.Fatalf("staged %d times, mounted for pods at %v and bound %v, want the staging mount bound", mounter.mountCalls, mounter.podMounts, *binds)
+	}
+	if state := readMountState(t, stateDir); state.MountEndpoint != currentEndpoint {
+		t.Errorf("the staging mount is recorded for %q, want the current service", state.MountEndpoint)
+	}
+}

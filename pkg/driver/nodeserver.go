@@ -475,6 +475,13 @@ func (ns *NodeServer) publish(vol *Volume, stagingPath, targetPath string, readO
 			return stagingPath, vol.Publish(stagingPath, targetPath, readOnly)
 		}
 		if !ns.canRestage(vol) {
+			if vol.mountEndpoint == ns.Driver.mountEndpoint {
+				// Found to be the current service's after all.
+				if err := ns.saveMountState(vol); err != nil {
+					glog.Warningf("mount state: could not record the staging mount of volume %s: %v", vol.VolumeId, err)
+				}
+				return stagingPath, vol.Publish(stagingPath, targetPath, readOnly)
+			}
 			return targetPath, ns.mountForPod(vol, targetPath, readOnly)
 		}
 		if err := ns.restageVolume(vol); err != nil {
@@ -497,10 +504,20 @@ func (ns *NodeServer) canRestage(vol *Volume) bool {
 	}
 	// A takeover of the staging mount that the current service has not
 	// finished would refuse the new mount, after the old one was stopped.
-	// A service that cannot be asked, or predates the answer, holds none.
-	if pending, err := ns.takeoverPendingAtCurrent(vol.VolumeId, vol.StagedPath); err == nil && pending {
-		glog.Infof("volume %s: the current mount service is still taking over the mount at %s, leaving it", vol.VolumeId, vol.StagedPath)
-		return false
+	// The current service may hold the mount by now, a takeover that timed
+	// out having finished since, or still be taking it over: a restage
+	// would stop the mount it serves, or be refused after the old one was
+	// stopped. One question answers both. A service that cannot be asked,
+	// or predates the answer, holds none and takes none over.
+	if held, pending, err := ns.currentStagingState(vol.VolumeId, vol.StagedPath); err == nil {
+		if held {
+			ns.settleStagingOwner(vol, true)
+			return false
+		}
+		if pending {
+			glog.Infof("volume %s: the current mount service is still taking over the mount at %s, leaving it", vol.VolumeId, vol.StagedPath)
+			return false
+		}
 	}
 	client, err := mountmanager.NewClient(vol.mountEndpoint)
 	if err == nil {
