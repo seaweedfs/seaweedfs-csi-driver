@@ -599,3 +599,33 @@ func (ns *NodeServer) podMountsForTest(volumeID, name, endpoint string) {
 	tracked, _ := ns.volumes.Load(volumeID)
 	tracked.(*Volume).podMounts.Store("/pods/"+name, &podMount{mountEndpoint: endpoint})
 }
+
+// A staging mount that no pod uses, of another service, is not stopped for a
+// stage through the current service while that service is still taking it
+// over: the stage would be refused after the old mount was gone. The pod gets
+// a mount of its own instead.
+func TestNoRestageWhileTheCurrentServiceTakesTheStagingMountOver(t *testing.T) {
+	ctx := context.Background()
+	oldEndpoint, oldUnmounts := startFakeMountService(t)
+	stage, stateDir, _ := stagedThrough(t, oldEndpoint)
+	mounter := &fakeMounter{}
+	ns := restartNodeServer(t, stateDir, currentEndpoint, stage, mounter)
+	ns.mountedFn = func(string, string) (bool, error) { return false, nil }
+	ns.fuseMountsFn = func() (map[string]string, error) {
+		return map[string]string{stage: "0:12"}, nil
+	}
+	ns.takeoverPendingFn = func(_, target string) (bool, error) { return target == stage, nil }
+
+	target := filepath.Join(t.TempDir(), "target")
+	if _, err := ns.NodePublishVolume(ctx, publishRequest(stage, target)); err != nil {
+		t.Fatalf("publish: %v", err)
+	}
+	select {
+	case req := <-oldUnmounts:
+		t.Fatalf("the staging mount was stopped while the current service takes it over: %+v", req)
+	default:
+	}
+	if mounter.mountCalls != 0 || !slices.Equal(mounter.podMounts, []string{target}) {
+		t.Fatalf("staged %d times and mounted for pods at %v, want only a pod mount at %s", mounter.mountCalls, mounter.podMounts, target)
+	}
+}
