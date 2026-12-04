@@ -210,7 +210,10 @@ func (ns *NodeServer) startTakeoverLoop(interval time.Duration) {
 // becomes true, not at every tick; wasIdle is the result of the tick before.
 func (ns *NodeServer) takeoverStep(wasIdle bool) (idle bool) {
 	held := ns.runTakeoverTick()
-	idle = !held && ns.previousServiceHoldsNothing()
+	// Asked at every tick, also while mounts are held: it logs the mounts
+	// the previous service holds without a record, which nothing moves.
+	previousEmpty := ns.previousServiceHoldsNothing()
+	idle = !held && previousEmpty
 	if idle && !wasIdle {
 		logf := ns.takeoverLogf
 		if logf == nil {
