@@ -117,21 +117,12 @@ func (ns *NodeServer) takeOver(vol *Volume, target, localSocket string, build fu
 	return nil, err
 }
 
-// takeOverStaging moves the staging mount of a volume that another mount
-// service holds to the current one, through the weed handover. On success the
-// current service holds the mount and the volume records it. The caller holds
-// the volume lock. It returns errTakeoverSkipped when it did not try, and the
-// reason when the takeover failed.
+// takeOverStaging moves the staging mount of a volume, which the caller has
+// found to be another mount service's, to the current one through the weed
+// handover. On success the current service holds the mount and the volume
+// records it. The caller holds the volume lock. It returns errTakeoverSkipped
+// when it did not try, and the reason when the takeover failed.
 func (ns *NodeServer) takeOverStaging(vol *Volume) error {
-	if !ns.takeoverEnabled() || vol.StagedPath == "" || !ns.stagedByOtherService(vol) {
-		return errTakeoverSkipped
-	}
-	return ns.takeOverStagingOfOther(vol)
-}
-
-// takeOverStagingOfOther is takeOverStaging for a staging mount that the
-// caller has found to be another service's.
-func (ns *NodeServer) takeOverStagingOfOther(vol *Volume) error {
 	if !ns.takeoverEnabled() || ns.inTakeoverBackoff(vol.VolumeId) || !ns.serviceHandsOver(vol.mountEndpoint) {
 		return errTakeoverSkipped
 	}
@@ -343,7 +334,7 @@ func (ns *NodeServer) takeoverVolume(id string) (held, moved bool) {
 			before := vol.mountEndpoint
 			if ns.settleStagingOwner(vol, mounted) {
 				held = true
-				if ns.takeOverStagingOfOther(vol) == nil {
+				if ns.takeOverStaging(vol) == nil {
 					return true, true
 				}
 			} else if vol.mountEndpoint != before {
