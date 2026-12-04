@@ -49,6 +49,7 @@ func NewNodeServer(n *SeaweedFsDriver) *NodeServer {
 	}
 	ns.startHealthMonitor(defaultHealthCheckInterval)
 	ns.startOrphanSweeper(defaultOrphanSweepInterval)
+	ns.startTakeoverLoop(takeoverInterval)
 	return ns
 }
 

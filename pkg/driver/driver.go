@@ -71,6 +71,11 @@ type SeaweedFsDriver struct {
 	// mounted through before it recorded mount services. Empty means that
 	// those mounts have no known mount service.
 	PreviousMountEndpoint string
+
+	// MountTakeover lets the node plugin move the live weed mounts of a
+	// mount service other than the current one to the current one through
+	// the weed handover, instead of waiting for the pods that use them.
+	MountTakeover bool
 }
 
 func NewSeaweedFsDriver(name, filer, nodeID, endpoint, mountEndpoint string, enableAttacher bool) *SeaweedFsDriver {

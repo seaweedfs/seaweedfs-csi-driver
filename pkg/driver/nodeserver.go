@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/seaweedfs/seaweedfs-csi-driver/pkg/mountmanager"
@@ -96,6 +97,21 @@ type NodeServer struct {
 	fuseMountsFn func() (map[string]string, error)
 
 	mountPointProbes sync.Map // map[string]*mountPointProbe
+
+	// takeoverBackoffs holds, per volume ID, until when a failed takeover
+	// leaves the volume alone (time.Time).
+	takeoverBackoffs sync.Map
+	// takeoverUnsupported is set once the current mount service answered a
+	// takeover request with 404: takeovers are then off for the process.
+	takeoverUnsupported atomic.Bool
+	// takeoverCapable holds, per mount service endpoint, whether that service
+	// leaves a mount alone after its weed handed it over (bool).
+	takeoverCapable sync.Map
+	// takeoverLogf logs the line of the takeover loop that says the previous
+	// mount service holds nothing (injectable for tests; nil logs it).
+	takeoverLogf func(format string, args ...any)
+	// takeoverWg lets NodeCleanup wait for the takeover loop to exit.
+	takeoverWg sync.WaitGroup
 }
 
 func (ns *NodeServer) loadPersistedVolumeAttributes(ctx context.Context, volumeID string) (map[string]string, error) {
@@ -436,6 +452,11 @@ func (ns *NodeServer) publish(vol *Volume, stagingPath, targetPath string, readO
 		return targetPath, ns.mountForPod(vol, targetPath, readOnly)
 	}
 	if ns.stagedByOtherService(vol) {
+		if ns.takeOverStaging(vol) == nil {
+			// The current service holds the staging mount now, and the
+			// pod binds it like any other.
+			return stagingPath, vol.Publish(stagingPath, targetPath, readOnly)
+		}
 		if !ns.canRestage(vol) {
 			return targetPath, ns.mountForPod(vol, targetPath, readOnly)
 		}
@@ -956,6 +977,7 @@ func (ns *NodeServer) NodeCleanup() {
 		// volume in a half-staged state.
 		ns.recoveryWg.Wait()
 		ns.sweeperWg.Wait()
+		ns.takeoverWg.Wait()
 		glog.Infof("node cleanup: health monitor stopped, mount service retains mounts across restarts")
 	})
 }
