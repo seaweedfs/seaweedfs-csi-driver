@@ -193,6 +193,46 @@ stages the volume again through the new service. Until then every new pod of
 that volume runs a weed mount of its own, which takes more memory and cache
 space on a node where many pods use the volume.
 
+### Moving mounts without waiting for pods
+
+With a weed that has the mount handover in both mount services, the node
+plugin does not wait for the pods to end. A `weed mount` that is started with
+the same arguments on a directory that is a live mount takes that mount over:
+open files, locks and working directories carry on, with a pause of a few
+milliseconds (about 1.35 ms per 1000 inodes the kernel holds), and the old weed
+exits without unmounting. If the running weed refuses, the new one exits and
+the old one keeps serving. The cache of the new weed starts empty.
+
+  - When a pod is published and another service holds the staging mount, the
+    node plugin asks the current service to take that mount over first, and
+    the pod binds it. If that is refused, a pod gets a mount of its own as
+    described above.
+  - With `--previousMountEndpoint` set, a loop takes over the mounts that the
+    previous service holds, staging mounts and pod mounts, one every 10 seconds.
+  - A volume whose takeover failed is left alone for 10 minutes. A mount whose
+    weed has no handover (nothing answers on its `.handover.sock` next to the
+    local socket) is not asked for a takeover and ends with its pods as before.
+  - `--mountTakeover=false` turns all of this off.
+
+Both mount services need a version with the `/takeover` request: the current
+one to take mounts over, and the one that holds a mount so that it leaves the
+mount alone after its weed handed it over (an older service unmounts the
+target of every weed mount that exits). The node plugin asks the service that
+holds a mount first, and leaves the mounts of an older one to end with their
+pods. The weed of the old service needs the handover. If the current service
+does not know the request, the node plugin logs it once and stops trying. A
+takeover holds the volume lock for its whole length, which includes the flush
+of dirty data in the running weed; a kubelet call for that volume waits
+meanwhile.
+
+A node is done when the node plugin logs
+`the previous mount service <endpoint> holds no mounts on this node`. It logs it
+once, when the last mount has moved, and checks on at the same interval, so a
+pod of an old service that appears later is moved too. Then the old mount
+service pod can be deleted on that node. If the line does not come, some mount
+is still held: look for the `taking over the mount ... failed` warnings, or for
+mounts of an older weed.
+
 # Testing
 
 1. Create a persistent volume claim for 5GiB with name `seaweedfs-csi-pvc` and storage class `seaweedfs-storage`. The requested size is applied as a quota to the SeaweedFS collection used by the mount.
