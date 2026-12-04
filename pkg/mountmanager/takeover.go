@@ -59,6 +59,9 @@ func (m *Manager) Takeover(req *MountRequest) (*MountResponse, error) {
 			if entry.volumeID != req.VolumeID {
 				return nil, fmt.Errorf("target %s is already mounted by volume %s", target, entry.volumeID)
 			}
+			if entry.process.takingOver.Load() {
+				return nil, errTakeoverInProgress(target, entry)
+			}
 			glog.Infof("volume %s already mounted at %s", req.VolumeID, target)
 			return &MountResponse{LocalSocket: entry.localSocket}, nil
 		}

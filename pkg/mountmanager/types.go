@@ -38,6 +38,20 @@ type MountedResponse struct {
 	Mounted bool `json:"mounted"`
 }
 
+// ListRequest asks for the mounts the service holds.
+type ListRequest struct{}
+
+// ListedMount is a mount that the service runs a weed mount process for.
+type ListedMount struct {
+	VolumeID   string `json:"volumeId"`
+	TargetPath string `json:"targetPath"`
+}
+
+// ListResponse lists the mounts the service holds.
+type ListResponse struct {
+	Mounts []ListedMount `json:"mounts"`
+}
+
 // ErrorResponse is returned when the mount service encounters a failure.
 type ErrorResponse struct {
 	Error string `json:"error"`

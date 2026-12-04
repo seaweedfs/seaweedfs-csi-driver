@@ -52,6 +52,7 @@ func main() {
 	mux.HandleFunc("/takeover", makePostHandler(manager.Takeover))
 	mux.HandleFunc("/unmount", makePostHandler(manager.Unmount))
 	mux.HandleFunc("/mounted", makePostHandler(manager.Mounted))
+	mux.HandleFunc("/list", makePostHandler(manager.List))
 
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)

@@ -125,6 +125,16 @@ func (c *Client) SupportsTakeover() (bool, error) {
 	return false, err
 }
 
+// List returns the mounts the mount service holds. A service that predates
+// the request answers 404, which List returns as an error like any other.
+func (c *Client) List() ([]ListedMount, error) {
+	var resp ListResponse
+	if err := c.doPost("/list", &ListRequest{}, &resp); err != nil {
+		return nil, err
+	}
+	return resp.Mounts, nil
+}
+
 // Unmount unmounts a volume using the mount service.
 func (c *Client) Unmount(req *UnmountRequest) (*UnmountResponse, error) {
 	var resp UnmountResponse
