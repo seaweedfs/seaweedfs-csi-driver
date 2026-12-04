@@ -33,7 +33,6 @@ var (
 	kubeletPluginsDir    = flag.String("kubeletPluginsDir", "", "host path of the kubelet CSI plugins directory (e.g. /var/lib/kubelet/plugins); when set, orphan globalmount directories left by a mount restart are swept automatically")
 	mountStateDir        = flag.String("mountStateDir", "", "host-backed directory for restoring mount tracking after node plugin restarts")
 	previousEndpoint     = flag.String("previousMountEndpoint", "", "endpoint of the mount service that made the staging mounts for which the mount state names no mount service; such a mount is stopped through it, and replaced once no pod uses it")
-	mountTakeover        = flag.Bool("mountTakeover", true, "move the live weed mounts of another mount service (the previous one, or one named in the mount state) to the current mount service through the weed handover: a pod that is published gets the staging mount taken over, and with --previousMountEndpoint set a background loop takes the mounts of the previous service over one at a time. Needs a weed with the handover in both mount services; a mount of an older weed is left to end with its pods. Set to false to keep the mounts where they are")
 	uidMap               = flag.String("map.uid", "", "map local uid to uid on filer, comma-separated <local_uid>:<filer_uid>")
 	gidMap               = flag.String("map.gid", "", "map local gid to gid on filer, comma-separated <local_gid>:<filer_gid>")
 	dataCenter           = flag.String("dataCenter", "", "dataCenter this node is running in (locality-definition)")
@@ -104,7 +103,6 @@ func main() {
 	drv.KubeletPluginsDir = *kubeletPluginsDir
 	drv.MountStateDir = *mountStateDir
 	drv.PreviousMountEndpoint = *previousEndpoint
-	drv.MountTakeover = *mountTakeover
 	drv.UidMap = *uidMap
 	drv.GidMap = *gidMap
 	drv.DataCenter = *dataCenter

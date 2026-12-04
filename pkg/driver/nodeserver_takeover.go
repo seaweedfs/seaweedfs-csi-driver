@@ -69,7 +69,7 @@ func (ns *NodeServer) serviceHandsOver(endpoint string) bool {
 }
 
 func (ns *NodeServer) takeoverEnabled() bool {
-	return ns.Driver.MountTakeover && !ns.takeoverUnsupported.Load()
+	return !ns.takeoverUnsupported.Load()
 }
 
 func (ns *NodeServer) inTakeoverBackoff(volumeID string) bool {
@@ -180,11 +180,10 @@ func (ns *NodeServer) takeOverPodMount(vol *Volume, target string, pm *podMount)
 
 // startTakeoverLoop moves the mounts that the previous mount service still
 // holds to the current one, one at a time, every interval until stopCh
-// closes. It does nothing unless takeovers are on and a previous mount
-// service is named.
+// closes. It does nothing unless a previous mount service is named.
 func (ns *NodeServer) startTakeoverLoop(interval time.Duration) {
 	previous := ns.Driver.PreviousMountEndpoint
-	if !ns.Driver.MountTakeover || previous == "" || previous == ns.Driver.mountEndpoint {
+	if previous == "" || previous == ns.Driver.mountEndpoint {
 		return
 	}
 	ns.takeoverWg.Add(1)
