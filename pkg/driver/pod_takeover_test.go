@@ -109,7 +109,6 @@ func takeoverNode(t *testing.T, svc *takeoverService, stateDir, stage string, bi
 	t.Cleanup(func() { os.RemoveAll(dir) })
 	ns.Driver.volumeSocketDir = dir
 	ns.Driver.CacheDir = t.TempDir()
-	ns.Driver.MountTakeover = true
 	ns.mounterFactory = newMounter
 	return ns
 }
@@ -316,22 +315,6 @@ func TestUnsupportedTakeoverTurnsTakeoversOff(t *testing.T) {
 	}
 }
 
-func TestTakeoversOffByFlag(t *testing.T) {
-	_, stage, stateDir := stagedThroughOld(t)
-	svc := startTakeoverService(t)
-	ns := takeoverNode(t, svc, stateDir, stage)
-	ns.Driver.MountTakeover = false
-	answerHandover(t, ns, stagedVolumeID)
-	ns.mountedFn = func(_, target string) (bool, error) { return false, nil }
-
-	if _, err := ns.NodePublishVolume(context.Background(), publishRequest(stage, filepath.Join(t.TempDir(), "t"))); err != nil {
-		t.Fatalf("publish: %v", err)
-	}
-	if got := svc.takeoverTargets(); len(got) != 0 {
-		t.Fatalf("takeovers of %v with --mountTakeover=false", got)
-	}
-}
-
 // previousSetup stages the volume through an old service and publishes two
 // pods through a middle one, so that a node plugin on a third service finds
 // a staging mount held by the old service and two pod mounts held by the
@@ -532,7 +515,7 @@ func TestTakeoverLoopMovesOneMountPerTick(t *testing.T) {
 	}
 }
 
-// The loop starts only when takeovers are on and a previous service is named,
+// The loop starts only when a previous service is named,
 // and keeps going on its own until the node plugin stops.
 func TestTakeoverLoopRunsInTheBackground(t *testing.T) {
 	svc, ns, stage, ro, rw, _ := previousSetup(t)
@@ -541,14 +524,11 @@ func TestTakeoverLoopRunsInTheBackground(t *testing.T) {
 	ns.stopCh = make(chan struct{})
 
 	previous := ns.Driver.PreviousMountEndpoint
-	ns.Driver.MountTakeover = false
-	ns.startTakeoverLoop(5 * time.Millisecond)
-	ns.Driver.MountTakeover = true
 	ns.Driver.PreviousMountEndpoint = ""
 	ns.startTakeoverLoop(5 * time.Millisecond)
 	time.Sleep(50 * time.Millisecond)
 	if got := svc.takeoverTargets(); len(got) != 0 {
-		t.Fatalf("the loop ran without takeovers on or a previous service: %v", got)
+		t.Fatalf("the loop ran without a previous service: %v", got)
 	}
 
 	ns.Driver.PreviousMountEndpoint = previous

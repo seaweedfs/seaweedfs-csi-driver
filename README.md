@@ -212,7 +212,6 @@ the old one keeps serving. The cache of the new weed starts empty.
   - A volume whose takeover failed is left alone for 10 minutes. A mount whose
     weed has no handover (nothing answers on its `.handover.sock` next to the
     local socket) is not asked for a takeover and ends with its pods as before.
-  - `--mountTakeover=false` turns all of this off.
 
 Both mount services need a version with the `/takeover` request: the current
 one to take mounts over, and the one that holds a mount so that it leaves the
