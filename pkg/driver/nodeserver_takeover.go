@@ -209,7 +209,8 @@ func (ns *NodeServer) startTakeoverLoop(interval time.Duration) {
 // mount service holds nothing now. The line that says so is logged when that
 // becomes true, not at every tick; wasIdle is the result of the tick before.
 func (ns *NodeServer) takeoverStep(wasIdle bool) (idle bool) {
-	idle = !ns.runTakeoverTick()
+	held := ns.runTakeoverTick()
+	idle = !held && ns.previousServiceHoldsNothing()
 	if idle && !wasIdle {
 		logf := ns.takeoverLogf
 		if logf == nil {
@@ -218,6 +219,55 @@ func (ns *NodeServer) takeoverStep(wasIdle bool) (idle bool) {
 		logf("the previous mount service %s holds no mounts on this node", ns.Driver.PreviousMountEndpoint)
 	}
 	return idle
+}
+
+// previousServiceHoldsNothing asks the previous mount service which mounts it
+// holds. Only its answer can say that it holds none, since the node plugin
+// knows only the mounts it has records for, and a failed question says
+// nothing. A mount that the service holds and the node plugin has no record
+// of is logged once: nothing moves it, and the service has to stay until it
+// ends.
+func (ns *NodeServer) previousServiceHoldsNothing() bool {
+	previous := ns.Driver.PreviousMountEndpoint
+	list := ns.listMountsFn
+	if list == nil {
+		list = func(endpoint string) ([]mountmanager.ListedMount, error) {
+			client, err := mountmanager.NewClient(endpoint)
+			if err != nil {
+				return nil, err
+			}
+			return client.List()
+		}
+	}
+	mounts, err := list(previous)
+	if err != nil {
+		glog.V(1).Infof("cannot ask the previous mount service %s for its mounts: %v", previous, err)
+		return false
+	}
+	for _, m := range mounts {
+		if ns.tracksMount(m.VolumeID, m.TargetPath) {
+			continue
+		}
+		if _, logged := ns.untrackedLogged.LoadOrStore(m.TargetPath, true); !logged {
+			glog.Warningf("the previous mount service %s holds the mount of volume %s at %s, which this node plugin has no record of: it is not taken over, and that service has to stay until the mount ends", previous, m.VolumeID, m.TargetPath)
+		}
+	}
+	return len(mounts) == 0
+}
+
+// tracksMount reports whether the node plugin has a record of the mount of the
+// volume at target: its staging mount or one of its pod mounts.
+func (ns *NodeServer) tracksMount(volumeID, target string) bool {
+	tracked, ok := ns.volumes.Load(volumeID)
+	if !ok {
+		return false
+	}
+	vol := tracked.(*Volume)
+	if vol.StagedPath == target {
+		return true
+	}
+	_, ok = vol.podMounts.Load(target)
+	return ok
 }
 
 // runTakeoverTick wraps takeoverTick with panic recovery, as the other
@@ -268,18 +318,24 @@ func (ns *NodeServer) takeoverVolume(id string) (held, moved bool) {
 		return false, false
 	}
 	vol := tracked.(*Volume)
-	if vol.StagedPath != "" {
-		before := vol.mountEndpoint
-		if ns.stagedByOtherService(vol) {
+	if vol.StagedPath != "" && vol.mountEndpoint != ns.Driver.mountEndpoint {
+		if _, err := ns.mountedByCurrentService(id, vol.StagedPath); err != nil {
+			// Who holds the mount is unknown until the current service
+			// answers: count it as still held.
 			held = true
-			if ns.takeOverStaging(vol) == nil {
-				return true, true
-			}
-		} else if vol.mountEndpoint != before {
-			// The current service holds the mount already, as after a
-			// restart in the middle of a takeover.
-			if err := ns.saveMountState(vol); err != nil {
-				glog.Warningf("mount state: could not record the staging mount of volume %s: %v", id, err)
+		} else {
+			before := vol.mountEndpoint
+			if ns.stagedByOtherService(vol) {
+				held = true
+				if ns.takeOverStaging(vol) == nil {
+					return true, true
+				}
+			} else if vol.mountEndpoint != before {
+				// The current service holds the mount already, as after a
+				// restart in the middle of a takeover.
+				if err := ns.saveMountState(vol); err != nil {
+					glog.Warningf("mount state: could not record the staging mount of volume %s: %v", id, err)
+				}
 			}
 		}
 	}
@@ -292,12 +348,30 @@ func (ns *NodeServer) takeoverVolume(id string) (held, moved bool) {
 	})
 	sort.Strings(targets)
 	for _, target := range targets {
-		held = true
-		pm, ok := vol.podMounts.Load(target)
+		tracked, ok := vol.podMounts.Load(target)
 		if !ok {
 			continue
 		}
-		if ns.takeOverPodMount(vol, target, pm.(*podMount)) == nil {
+		pm := tracked.(*podMount)
+		// The current service may hold the mount already, as after a restart
+		// in the middle of a takeover: then the record follows it. Until the
+		// current service answers, the mount counts as held.
+		current, err := ns.mountedByCurrentService(id, target)
+		if err == nil && current {
+			if unmounter, uerr := ns.existingMountUnmounter(id, target, ns.Driver.mountEndpoint); uerr == nil {
+				pm.unmounter, pm.mountEndpoint = unmounter, ns.Driver.mountEndpoint
+				glog.Infof("volume %s: the current mount service holds the pod mount at %s already", id, target)
+				if serr := ns.saveMountState(vol); serr != nil {
+					glog.Warningf("mount state: could not record the pod mount of volume %s at %s: %v", id, target, serr)
+				}
+				continue
+			}
+		}
+		held = true
+		if err != nil {
+			continue
+		}
+		if ns.takeOverPodMount(vol, target, pm) == nil {
 			return true, true
 		}
 	}
