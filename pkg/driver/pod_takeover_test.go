@@ -5,6 +5,7 @@ package driver
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -366,7 +367,101 @@ func previousSetup(t *testing.T) (svc *takeoverService, ns *NodeServer, stage, r
 	answerHandover(t, ns, stagedVolumeID)
 	answerHandover(t, ns, podMountName(stagedVolumeID, ro))
 	answerHandover(t, ns, podMountName(stagedVolumeID, rw))
+	ns.listMountsFn = honestPreviousService(ns)
 	return svc, ns, stage, ro, rw, stateDir
+}
+
+// honestPreviousService answers the question for the mounts of a mount
+// service with the pod mounts that the node plugin still records for it.
+func honestPreviousService(ns *NodeServer) func(string) ([]mountmanager.ListedMount, error) {
+	return func(endpoint string) ([]mountmanager.ListedMount, error) {
+		var mounts []mountmanager.ListedMount
+		tracked, _ := ns.volumes.Load(stagedVolumeID)
+		tracked.(*Volume).podMounts.Range(func(target, pm any) bool {
+			if pm.(*podMount).mountEndpoint == endpoint {
+				mounts = append(mounts, mountmanager.ListedMount{VolumeID: stagedVolumeID, TargetPath: target.(string)})
+			}
+			return true
+		})
+		return mounts, nil
+	}
+}
+
+// The line that the previous service holds nothing comes only from that
+// service's own answer: a mount it holds that the node plugin has no record
+// of, or a question it does not answer, keeps the line back.
+func TestTakeoverLoopWaitsForThePreviousServiceToHoldNothing(t *testing.T) {
+	_, ns, _, _, _, _ := previousSetup(t)
+	var logged []string
+	ns.takeoverLogf = func(format string, args ...any) { logged = append(logged, fmt.Sprintf(format, args...)) }
+	honest := honestPreviousService(ns)
+	untracked := mountmanager.ListedMount{VolumeID: "unknown", TargetPath: "/var/lib/kubelet/plugins/x/globalmount"}
+	answer := func(endpoint string) ([]mountmanager.ListedMount, error) {
+		mounts, _ := honest(endpoint)
+		return append(mounts, untracked), nil
+	}
+	ns.listMountsFn = answer
+
+	idle := false
+	for range 5 {
+		idle = ns.takeoverStep(idle)
+	}
+	if idle || len(logged) != 0 {
+		t.Fatalf("idle %v, logged %q, while the previous service holds a mount without a record", idle, logged)
+	}
+	if _, ok := ns.untrackedLogged.Load(untracked.TargetPath); !ok {
+		t.Error("the mount without a record was not logged")
+	}
+
+	ns.listMountsFn = func(string) ([]mountmanager.ListedMount, error) { return nil, errors.New("connection refused") }
+	if idle = ns.takeoverStep(idle); idle || len(logged) != 0 {
+		t.Fatalf("idle %v, logged %q, although the previous service did not answer", idle, logged)
+	}
+
+	ns.listMountsFn = honest
+	if idle = ns.takeoverStep(idle); !idle || len(logged) != 1 {
+		t.Fatalf("idle %v, logged %q, want the line once the previous service holds nothing", idle, logged)
+	}
+}
+
+// A staging mount that another service is recorded for counts as held while
+// the current service cannot say whether it holds it.
+func TestTakeoverLoopCountsAnUnansweredOwnerAsHeld(t *testing.T) {
+	_, stage, stateDir := stagedThroughOld(t)
+	svc := startTakeoverService(t)
+	ns := takeoverNode(t, svc, stateDir, stage)
+	answerHandover(t, ns, stagedVolumeID)
+	ns.mountedFn = func(string, string) (bool, error) { return false, errors.New("connection refused") }
+	if held := ns.takeoverTick(); !held {
+		t.Fatal("a mount whose holder could not be asked counts as moved")
+	}
+	if got := svc.takeoverTargets(); len(got) != 0 {
+		t.Fatalf("takeovers of %v while the current service did not answer", got)
+	}
+}
+
+// A pod mount that the record gives to another service, which the current
+// service holds already (a takeover that finished before the record was
+// written), is recorded for the current service without another takeover.
+func TestTakeoverLoopFollowsAPodMountTheCurrentServiceHolds(t *testing.T) {
+	svc, ns, stage, ro, _, stateDir := previousSetup(t)
+	// The current service holds the staging mount and the pod mount at ro, so
+	// that this tick gets to the pod mounts without moving anything first.
+	ns.mountedFn = func(_, target string) (bool, error) { return target == ro || target == stage, nil }
+	ns.takeoverStep(false)
+	tracked, _ := ns.volumes.Load(stagedVolumeID)
+	pm, _ := tracked.(*Volume).podMounts.Load(ro)
+	if got := pm.(*podMount).mountEndpoint; got != svc.endpoint {
+		t.Fatalf("the pod mount at %s is recorded for %s, want the current service", ro, got)
+	}
+	for _, target := range svc.takeoverTargets() {
+		if target == ro {
+			t.Fatalf("the pod mount at %s was taken over again", ro)
+		}
+	}
+	if state := readMountState(t, stateDir); state.PodMounts[ro] != svc.endpoint {
+		t.Errorf("recorded pod mounts %v", state.PodMounts)
+	}
 }
 
 // The loop takes one mount over per tick, the staging mount and then each pod

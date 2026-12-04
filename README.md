@@ -226,12 +226,16 @@ of dirty data in the running weed; a kubelet call for that volume waits
 meanwhile.
 
 A node is done when the node plugin logs
-`the previous mount service <endpoint> holds no mounts on this node`. It logs it
-once, when the last mount has moved, and checks on at the same interval, so a
-pod of an old service that appears later is moved too. Then the old mount
-service pod can be deleted on that node. If the line does not come, some mount
-is still held: look for the `taking over the mount ... failed` warnings, or for
-mounts of an older weed.
+`the previous mount service <endpoint> holds no mounts on this node`. The node
+plugin asks the previous service itself (`/list`), and logs the line only when
+that service answers that it holds no mount, once, when the last one has gone.
+It checks on at the same interval, so a pod of an old service that appears
+later is moved too. Then the old mount service pod can be deleted on that node.
+If the line does not come, some mount is still held: look for the
+`taking over the mount ... failed` warnings, for mounts of an older weed, and
+for the warning about a mount that the previous service holds and the node
+plugin has no record of (for example without `--mountStateDir`): such a mount
+is not moved, and the old service has to stay until it ends.
 
 # Testing
 

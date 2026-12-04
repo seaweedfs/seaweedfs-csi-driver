@@ -112,6 +112,12 @@ type NodeServer struct {
 	takeoverLogf func(format string, args ...any)
 	// takeoverWg lets NodeCleanup wait for the takeover loop to exit.
 	takeoverWg sync.WaitGroup
+	// listMountsFn asks a mount service for the mounts it holds
+	// (injectable for tests; nil asks the service).
+	listMountsFn func(endpoint string) ([]mountmanager.ListedMount, error)
+	// untrackedLogged holds the targets of mounts of the previous service
+	// that the node plugin has no record of, once each is logged.
+	untrackedLogged sync.Map
 }
 
 func (ns *NodeServer) loadPersistedVolumeAttributes(ctx context.Context, volumeID string) (map[string]string, error) {
