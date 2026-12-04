@@ -113,7 +113,7 @@ func (ns *NodeServer) takeOver(vol *Volume, target, localSocket string, build fu
 		return nil, err
 	}
 	ns.takeoverBackoffs.Store(vol.VolumeId, time.Now().Add(takeoverBackoff))
-	glog.Warningf("volume %s: taking over the mount at %s failed, the mount service that holds it keeps it and the volume is left alone for %v: %v", vol.VolumeId, target, takeoverBackoff, err)
+	glog.Warningf("volume %s: taking over the mount at %s failed, the mount service that holds it keeps it, and takeovers of the volume wait %v: %v", vol.VolumeId, target, takeoverBackoff, err)
 	return nil, err
 }
 
@@ -312,8 +312,12 @@ func (ns *NodeServer) takeoverTick() (held bool) {
 			held = true
 			continue
 		}
-		volumeHeld, moved := ns.takeoverVolume(id)
-		mutex.Unlock()
+		volumeHeld, moved := func() (bool, bool) {
+			// A panic in there is recovered by runTakeoverTick: the
+			// volume lock must not stay taken.
+			defer mutex.Unlock()
+			return ns.takeoverVolume(id)
+		}()
 		held = held || volumeHeld
 		if moved {
 			return true

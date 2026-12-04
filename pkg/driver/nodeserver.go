@@ -507,17 +507,20 @@ func (ns *NodeServer) canRestage(vol *Volume) bool {
 	// The current service may hold the mount by now, a takeover that timed
 	// out having finished since, or still be taking it over: a restage
 	// would stop the mount it serves, or be refused after the old one was
-	// stopped. One question answers both. A service that cannot be asked,
-	// or predates the answer, holds none and takes none over.
-	if held, pending, err := ns.currentStagingState(vol.VolumeId, vol.StagedPath); err == nil {
-		if held {
-			ns.settleStagingOwner(vol, true)
-			return false
-		}
-		if pending {
-			glog.Infof("volume %s: the current mount service is still taking over the mount at %s, leaving it", vol.VolumeId, vol.StagedPath)
-			return false
-		}
+	// stopped. One question answers both; without an answer there is no
+	// restage. A service that predates the second part answers the first.
+	held, pending, err := ns.currentStagingState(vol.VolumeId, vol.StagedPath)
+	if err != nil {
+		glog.Infof("volume %s: cannot ask the current mount service about the mount at %s, leaving it: %v", vol.VolumeId, vol.StagedPath, err)
+		return false
+	}
+	if held {
+		ns.settleStagingOwner(vol, true)
+		return false
+	}
+	if pending {
+		glog.Infof("volume %s: the current mount service is still taking over the mount at %s, leaving it", vol.VolumeId, vol.StagedPath)
+		return false
 	}
 	client, err := mountmanager.NewClient(vol.mountEndpoint)
 	if err == nil {
