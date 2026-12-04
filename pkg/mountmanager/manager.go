@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -22,6 +24,16 @@ var kubeMounter = mount.New("")
 var lazyUnmount = LazyUnmount
 
 var startWeedMount = startWeedMountProcess
+
+// statfsFn checks that the FUSE connection behind a path still answers.
+var statfsFn = func(path string) error {
+	var st syscall.Statfs_t
+	return syscall.Statfs(path, &st)
+}
+
+// statfsTimeout bounds the statfs that tells a mount served by another weed
+// mount process from a dead one when a weed mount process has exited.
+var statfsTimeout = 2 * time.Second
 
 // Manager owns weed mount processes and exposes helpers to start and stop them.
 //
@@ -345,7 +357,7 @@ func (m *Manager) startMount(req *MountRequest, target string) (*mountEntry, err
 		return nil, errors.New("mountArgs is required")
 	}
 
-	process, err := startWeedMount(m.weedBinary, args, target, req.VolumeID)
+	process, err := startWeedMount(m.weedBinary, args, target, req.VolumeID, req.LocalSocket)
 	if err != nil {
 		return nil, err
 	}
@@ -429,6 +441,20 @@ type weedMountProcess struct {
 	// done is closed after wait() finishes its full cleanup (including
 	// the kubeMounter.Unmount of the target).
 	done chan struct{}
+	// takingOver is set while the process is taking over a mount that
+	// another weed mount process still serves. Such a process never
+	// unmounts the target when it exits: the old process keeps serving it.
+	takingOver atomic.Bool
+	// handoverSocket is the socket on which a weed mount with this local
+	// socket answers a successor. Empty when the local socket is unknown.
+	handoverSocket string
+	// statfs and statfsWait are statfsFn and statfsTimeout as they were when
+	// the process started: wait() runs until the process exits, which can be
+	// after a test has set them for the next one. Unset, the current ones.
+	statfs     func(string) error
+	statfsWait time.Duration
+	// tail keeps the last lines the process wrote. It can be nil.
+	tail *outputTail
 }
 
 // weedOutputWaitDelay bounds how long Wait keeps reading the output pipes
@@ -443,30 +469,19 @@ func newWeedCommand(command string, args []string, volumeID string) (*exec.Cmd, 
 	cmd := exec.Command(command, args...)
 	stdout := newLogForwarder(volumeID, "stdout")
 	stderr := newLogForwarder(volumeID, "stderr")
+	tail := &outputTail{}
+	stdout.outTail, stderr.outTail = tail, tail
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 	cmd.WaitDelay = weedOutputWaitDelay
 	return cmd, []*logForwarder{stdout, stderr}
 }
 
-func startWeedMountProcess(command string, args []string, target string, volumeID string) (*weedMountProcess, error) {
-	cmd, output := newWeedCommand(command, args, volumeID)
-
-	glog.V(0).Infof("[%s] Starting weed mount: %s %s", volumeID, command, strings.Join(args, " "))
-
-	if err := cmd.Start(); err != nil {
-		return nil, fmt.Errorf("starting weed mount: %w", err)
+func startWeedMountProcess(command string, args []string, target string, volumeID string, localSocket string) (*weedMountProcess, error) {
+	process, err := spawnWeedMount(command, args, target, volumeID, localSocket, false)
+	if err != nil {
+		return nil, err
 	}
-
-	process := &weedMountProcess{
-		cmd:    cmd,
-		target: target,
-		output: output,
-		exited: make(chan struct{}),
-		done:   make(chan struct{}),
-	}
-
-	go process.wait()
 
 	if err := waitForMount(target, 10*time.Second, process); err != nil {
 		if stopErr := process.stop(); stopErr != nil {
@@ -475,6 +490,36 @@ func startWeedMountProcess(command string, args []string, target string, volumeI
 		return nil, err
 	}
 
+	return process, nil
+}
+
+// spawnWeedMount starts a weed mount process and the goroutine that waits for
+// it. takingOver is set before the process runs, so that no exit of it can
+// be taken for the exit of the process that serves the mount.
+func spawnWeedMount(command string, args []string, target string, volumeID string, localSocket string, takingOver bool) (*weedMountProcess, error) {
+	cmd, output := newWeedCommand(command, args, volumeID)
+
+	glog.V(0).Infof("[%s] Starting weed mount: %s %s", volumeID, command, strings.Join(args, " "))
+
+	process := &weedMountProcess{
+		cmd:    cmd,
+		target: target,
+		output: output,
+		exited: make(chan struct{}),
+		done:   make(chan struct{}),
+		tail:   output[0].outTail,
+	}
+	if localSocket != "" {
+		process.handoverSocket = HandoverSocketPath(localSocket)
+	}
+	process.statfs, process.statfsWait = statfsFn, statfsTimeout
+	process.takingOver.Store(takingOver)
+
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("starting weed mount: %w", err)
+	}
+
+	go process.wait()
 	return process, nil
 }
 
@@ -497,9 +542,66 @@ func (p *weedMountProcess) wait() {
 
 	// Brief delay to allow FUSE cleanup and pending I/O to complete before unmounting
 	time.Sleep(100 * time.Millisecond)
-	unmountAfterExit(p.target)
+	switch {
+	case p.servedByAnother(err):
+		glog.Infof("weed mount (pid: %d) exited and another weed mount process serves %s now: not unmounting it", p.cmd.Process.Pid, p.target)
+	case p.takingOver.Load():
+		// Nobody serves the mount that this process was to take over:
+		// the process it was to take it from died too. The node plugin's
+		// health checks deal with that mount.
+		glog.Warningf("weed mount (pid: %d) exited while taking over %s; leaving the mount alone", p.cmd.Process.Pid, p.target)
+	default:
+		unmountAfterExit(p.target)
+	}
 
 	close(p.done)
+}
+
+// servedByAnother reports whether another weed mount process serves the
+// target of this one, which has exited: one answers on its handover socket,
+// or this one exited with status 0 and left a mount that still answers. A
+// mount served by nobody is dead once its process has exited, since the
+// kernel aborts a FUSE connection whose last server is gone. Either way the
+// mount was handed over, or this process was taking it over and did not,
+// and unmounting it would cost the process that serves it its mount.
+func (p *weedMountProcess) servedByAnother(exitErr error) bool {
+	if p.handoverSocket != "" && answersHandover(p.handoverSocket) {
+		return true
+	}
+	statfs, wait := p.statfs, p.statfsWait
+	if statfs == nil {
+		statfs, wait = statfsFn, statfsTimeout
+	}
+	return exitErr == nil && liveMount(p.target, statfs, wait)
+}
+
+// answersHandover reports whether a weed mount listens on the handover socket.
+// The connection is closed without a word, which weed takes for a probe.
+func answersHandover(socket string) bool {
+	conn, err := net.DialTimeout("unix", socket, time.Second)
+	if err != nil {
+		return false
+	}
+	conn.Close()
+	return true
+}
+
+// liveMount reports whether target is a mount whose FUSE connection answers.
+// A statfs that does not answer in time counts as live: the mount may be
+// busy, and the node plugin's health checks deal with one that is dead.
+func liveMount(target string, statfs func(string) error, wait time.Duration) bool {
+	notMnt, err := kubeMounter.IsLikelyNotMountPoint(target)
+	if err != nil || notMnt {
+		return false
+	}
+	result := make(chan error, 1)
+	go func() { result <- statfs(target) }()
+	select {
+	case err := <-result:
+		return err == nil
+	case <-time.After(wait):
+		return true
+	}
 }
 
 // unmountAfterExit unmounts the target of a weed mount that has exited. A
@@ -597,6 +699,9 @@ type logForwarder struct {
 	stream   string
 	logf     func(format string, args ...interface{})
 
+	// outTail, if set, also keeps the last lines.
+	outTail *outputTail
+
 	mu      sync.Mutex
 	head    []byte // the current line, up to logLineHead bytes
 	tail    []byte // its last logLineTail bytes after head is full
@@ -660,6 +765,9 @@ func (f *logForwarder) emit() {
 	} else {
 		f.logf("[%s] %s: %s%s", f.volumeID, f.stream, head, tail)
 	}
+	if f.outTail != nil {
+		f.outTail.add(fmt.Sprintf("%s%s", head, tail))
+	}
 	f.head, f.tail, f.dropped = f.head[:0], f.tail[:0], 0
 }
 
@@ -670,4 +778,38 @@ func (f *logForwarder) flush() {
 	if len(f.head) > 0 || len(f.tail) > 0 || f.dropped > 0 {
 		f.emit()
 	}
+}
+
+// outputTailLines is how many of the last lines of a weed mount process an
+// error can quote.
+const outputTailLines = 10
+
+// outputTail keeps the last lines that a weed mount process wrote to stdout
+// and stderr, in the order they were logged.
+type outputTail struct {
+	mu    sync.Mutex
+	lines []string
+}
+
+func (t *outputTail) add(line string) {
+	const maxLine = 2 << 10
+	if len(line) > maxLine {
+		line = line[:maxLine/2] + " ... " + line[len(line)-maxLine/2:]
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.lines = append(t.lines, line)
+	if len(t.lines) > outputTailLines {
+		t.lines = t.lines[len(t.lines)-outputTailLines:]
+	}
+}
+
+// String returns the kept lines, one per line.
+func (t *outputTail) String() string {
+	if t == nil {
+		return ""
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return strings.Join(t.lines, "\n")
 }

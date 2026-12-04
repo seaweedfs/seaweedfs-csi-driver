@@ -2,6 +2,7 @@ package mountmanager
 
 import (
 	"errors"
+	"fmt"
 	"path/filepath"
 	"sync/atomic"
 	"syscall"
@@ -14,12 +15,23 @@ import (
 // the way the mount service waits for a weed mount at target.
 func waitForExitedWeedMount(t *testing.T, target string) {
 	t.Helper()
-	cmd, output := newWeedCommand("sh", []string{"-c", "exit 0"}, "vol")
+	waitForWeedMountExit(t, target, 0)
+}
+
+// waitForWeedMountExit is waitForExitedWeedMount for a process that exits
+// with the given status.
+func waitForWeedMountExit(t *testing.T, target string, status int) {
+	t.Helper()
+	newExitedWeedMount(t, target, status).wait()
+}
+
+func newExitedWeedMount(t *testing.T, target string, status int) *weedMountProcess {
+	t.Helper()
+	cmd, output := newWeedCommand("sh", []string{"-c", fmt.Sprintf("exit %d", status)}, "vol")
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start: %v", err)
 	}
-	p := &weedMountProcess{cmd: cmd, target: target, output: output, exited: make(chan struct{}), done: make(chan struct{})}
-	p.wait()
+	return &weedMountProcess{cmd: cmd, target: target, output: output, exited: make(chan struct{}), done: make(chan struct{})}
 }
 
 // TestWeedMountExitLeavesAnUnmountedTargetAlone checks that the target of a
@@ -60,15 +72,18 @@ func TestWeedMountExitLeavesAnUnmountedTargetAlone(t *testing.T) {
 
 // TestWeedMountExitUnmountsATargetLeftMounted checks that a target the weed
 // mount did not unmount, still mounted or with a dead FUSE connection, is
-// unmounted, lazily when the regular unmount fails.
+// unmounted, lazily when the regular unmount fails. A weed mount that exits
+// with status 0 and leaves a live mount has handed it over instead (see
+// takeover_test.go), so the still mounted case exits with a failure.
 func TestWeedMountExitUnmountsATargetLeftMounted(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
+		exitStatus int
 		checkErr   error
 		unmountErr error
 		wantLazy   bool
 	}{
-		{name: "still mounted"},
+		{name: "still mounted", exitStatus: 1},
 		{name: "dead FUSE connection", checkErr: syscall.ENOTCONN},
 		{name: "regular unmount fails", checkErr: syscall.ENOTCONN, unmountErr: errors.New("umount: target is busy"), wantLazy: true},
 	} {
@@ -90,7 +105,7 @@ func TestWeedMountExitUnmountsATargetLeftMounted(t *testing.T) {
 			})
 			defer restore()
 
-			waitForExitedWeedMount(t, target)
+			waitForWeedMountExit(t, target, tc.exitStatus)
 
 			if n := atomic.LoadInt32(&unmountCalls); n != 1 {
 				t.Fatalf("unmount called %d times, want 1", n)

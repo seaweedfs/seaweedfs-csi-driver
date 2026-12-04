@@ -24,7 +24,7 @@ func TestStartFailsAtOnceWhenWeedMountExitsBeforeMounting(t *testing.T) {
 	defer withFakeMounter("", mount.NewFakeMounter(nil), func(string) error { return nil })()
 
 	start := time.Now()
-	process, err := startWeedMountProcess("sh", []string{"-c", "echo 'bad option' >&2; exit 3"}, target, "vol")
+	process, err := startWeedMountProcess("sh", []string{"-c", "echo 'bad option' >&2; exit 3"}, target, "vol", "")
 	took := time.Since(start)
 
 	if err == nil {
