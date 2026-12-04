@@ -629,3 +629,27 @@ func TestNoRestageWhileTheCurrentServiceTakesTheStagingMountOver(t *testing.T) {
 		t.Fatalf("staged %d times and mounted for pods at %v, want only a pod mount at %s", mounter.mountCalls, mounter.podMounts, target)
 	}
 }
+
+// The loop asks the current service once about a staging mount and goes by
+// that answer: a second question that fails cannot turn a mount of another
+// service into a moved one.
+func TestTakeoverLoopGoesByOneAnswerAboutTheStagingMount(t *testing.T) {
+	_, stage, stateDir := stagedThroughOld(t)
+	svc := startTakeoverService(t)
+	ns := takeoverNode(t, svc, stateDir, stage)
+	answerHandover(t, ns, stagedVolumeID)
+	calls := 0
+	ns.mountedFn = func(string, string) (bool, error) {
+		calls++
+		if calls > 1 {
+			return false, errors.New("connection refused")
+		}
+		return false, nil
+	}
+	if held := ns.takeoverTick(); !held {
+		t.Fatal("the staging mount of another service counts as moved")
+	}
+	if got := svc.takeoverTargets(); !slices.Equal(got, []string{stage}) {
+		t.Fatalf("takeovers of %v, want the staging mount %s", got, stage)
+	}
+}

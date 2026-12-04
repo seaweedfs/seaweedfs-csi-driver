@@ -419,6 +419,13 @@ func (ns *NodeServer) stagedByOtherService(vol *Volume) bool {
 		glog.Infof("volume %s: cannot ask the mount service whether it holds the mount at %s, using that mount: %v", vol.VolumeId, vol.StagedPath, err)
 		return false
 	}
+	return ns.settleStagingOwner(vol, mounted)
+}
+
+// settleStagingOwner records which mount service holds the staging mount of
+// the volume, given whether the current service holds it, and reports
+// whether another one does. The caller holds the volume lock.
+func (ns *NodeServer) settleStagingOwner(vol *Volume, mounted bool) bool {
 	if !mounted {
 		if previous := ns.Driver.PreviousMountEndpoint; vol.mountEndpoint == "" && previous != "" && previous != ns.Driver.mountEndpoint {
 			if unmounter, err := ns.existingMountUnmounter(vol.VolumeId, vol.StagedPath, previous); err == nil {
