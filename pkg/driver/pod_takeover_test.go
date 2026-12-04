@@ -690,3 +690,51 @@ func TestNoRestageOfAStagingMountTheCurrentServiceHoldsByNow(t *testing.T) {
 		t.Errorf("the staging mount is recorded for %q, want the current service", state.MountEndpoint)
 	}
 }
+
+// A failed question to the current service about the staging mount leaves
+// the mount alone: that service may serve it by now.
+func TestNoRestageWithoutAnAnswerFromTheCurrentService(t *testing.T) {
+	ctx := context.Background()
+	oldEndpoint, oldUnmounts := startFakeMountService(t)
+	stage, stateDir, _ := stagedThrough(t, oldEndpoint)
+	mounter := &fakeMounter{}
+	ns := restartNodeServer(t, stateDir, currentEndpoint, stage, mounter)
+	calls := 0
+	ns.mountedFn = func(string, string) (bool, error) {
+		calls++
+		if calls > 1 {
+			return false, errors.New("connection reset")
+		}
+		return false, nil
+	}
+	ns.fuseMountsFn = func() (map[string]string, error) {
+		return map[string]string{stage: "0:12"}, nil
+	}
+
+	target := filepath.Join(t.TempDir(), "target")
+	if _, err := ns.NodePublishVolume(ctx, publishRequest(stage, target)); err != nil {
+		t.Fatalf("publish: %v", err)
+	}
+	select {
+	case req := <-oldUnmounts:
+		t.Fatalf("the staging mount was stopped although the current service did not answer: %+v", req)
+	default:
+	}
+	if mounter.mountCalls != 0 || !slices.Equal(mounter.podMounts, []string{target}) {
+		t.Fatalf("staged %d times and mounted for pods at %v, want only a pod mount", mounter.mountCalls, mounter.podMounts)
+	}
+}
+
+// A panic while the loop works on a volume leaves the volume's lock free.
+func TestTakeoverLoopReleasesTheVolumeLockOnPanic(t *testing.T) {
+	_, ns, _, _, _, _ := previousSetup(t)
+	ns.mountedFn = func(string, string) (bool, error) { panic("boom") }
+	if held := ns.runTakeoverTick(); !held {
+		t.Fatal("a tick that panicked counts as one with nothing held")
+	}
+	mutex := ns.getVolumeMutex(stagedVolumeID)
+	if !mutex.TryLock() {
+		t.Fatal("the volume lock stayed taken after a panic")
+	}
+	mutex.Unlock()
+}
