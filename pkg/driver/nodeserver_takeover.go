@@ -1,0 +1,305 @@
+package driver
+
+import (
+	"errors"
+	"net"
+	"sort"
+	"time"
+
+	"github.com/seaweedfs/seaweedfs-csi-driver/pkg/mountmanager"
+	"github.com/seaweedfs/seaweedfs/weed/glog"
+)
+
+// takeoverBackoff is how long a volume is left alone after a takeover of one
+// of its mounts failed. A refusal comes from the running weed (other options,
+// a blocked lock request, a failing flush), and it can stall the mount for a
+// while after the pause began, so the same attempt is not repeated at once.
+var takeoverBackoff = 10 * time.Minute
+
+// takeoverInterval is how often the background loop takes one mount over.
+var takeoverInterval = 10 * time.Second
+
+// handoverProbeTimeout bounds the probe of a handover socket.
+const handoverProbeTimeout = time.Second
+
+// errTakeoverSkipped is returned when no takeover was tried: they are off, the
+// volume is not held by another mount service, it is in a backoff, or the
+// weed that holds the mount does not answer on its handover socket.
+var errTakeoverSkipped = errors.New("no takeover tried")
+
+// probeHandover reports whether the weed mount that listens on localSocket
+// answers on its handover socket. A connection that is closed before it sends
+// anything is a probe, which weed does not log as an error. A weed without
+// the handover has no such socket, and a new weed mount would then unmount
+// the live mount before it mounts it again, so no takeover is asked for.
+func probeHandover(localSocket string) error {
+	conn, err := net.DialTimeout("unix", mountmanager.HandoverSocketPath(localSocket), handoverProbeTimeout)
+	if err != nil {
+		return err
+	}
+	return conn.Close()
+}
+
+// serviceHandsOver reports whether the mount service at endpoint, which holds
+// a mount, leaves that mount alone after its weed has handed it over. An older
+// service unmounts the target of every weed mount process that exits, so a
+// takeover of its mount would end with the mount detached. The answer is kept
+// per endpoint; a service that cannot be asked is asked again next time.
+func (ns *NodeServer) serviceHandsOver(endpoint string) bool {
+	if endpoint == "" {
+		return false
+	}
+	if known, ok := ns.takeoverCapable.Load(endpoint); ok {
+		return known.(bool)
+	}
+	client, err := mountmanager.NewClient(endpoint)
+	if err != nil {
+		return false
+	}
+	capable, err := client.SupportsTakeover()
+	if err != nil {
+		glog.V(1).Infof("cannot ask the mount service at %s whether it supports takeovers: %v", endpoint, err)
+		return false
+	}
+	ns.takeoverCapable.Store(endpoint, capable)
+	if !capable {
+		glog.Warningf("the mount service at %s predates takeovers and would unmount a mount after its weed handed it over: its mounts are not taken over and end with their pods", endpoint)
+	}
+	return capable
+}
+
+func (ns *NodeServer) takeoverEnabled() bool {
+	return ns.Driver.MountTakeover && !ns.takeoverUnsupported.Load()
+}
+
+func (ns *NodeServer) inTakeoverBackoff(volumeID string) bool {
+	until, ok := ns.takeoverBackoffs.Load(volumeID)
+	return ok && time.Now().Before(until.(time.Time))
+}
+
+// takeOver asks the current mount service to take over the mount at target
+// from the weed mount process that serves it, with the arguments that
+// build selects: a staging mount or a pod mount of the volume, whose weed
+// listens on localSocket. A failure puts the volume in a backoff. The caller
+// holds the volume lock and has checked that takeovers are on, that the
+// volume is not in a backoff and that the old weed answers the probe.
+func (ns *NodeServer) takeOver(vol *Volume, target, localSocket string, build func(takeoverMounter) (Unmounter, error), readOnly bool) (Unmounter, error) {
+	if vol.volContext == nil {
+		return nil, errTakeoverSkipped
+	}
+	mounter, _, capacity, hasCapacity, err := ns.prepareMount(vol.VolumeId, vol.volContext, readOnly)
+	if err == nil {
+		tm, ok := mounter.(takeoverMounter)
+		if !ok {
+			return nil, errTakeoverSkipped
+		}
+		var unmounter Unmounter
+		if unmounter, err = build(tm); err == nil {
+			// As after a stage. The mount is live and in use, so a quota
+			// that cannot be set is not worth unmounting it for: the new
+			// weed got the same capacity in -collectionQuotaMB.
+			if hasCapacity {
+				if qerr := setQuota(localSocket, capacity); qerr != nil {
+					glog.Warningf("volume %s: the mount at %s was taken over, but its quota could not be set: %v", vol.VolumeId, target, qerr)
+				}
+			}
+			return unmounter, nil
+		}
+	}
+	if errors.Is(err, mountmanager.ErrTakeoverUnsupported) {
+		if ns.takeoverUnsupported.CompareAndSwap(false, true) {
+			glog.Warningf("the mount service at %s does not support takeovers; mounts of other mount services stay where they are until their pods end", ns.Driver.mountEndpoint)
+		}
+		return nil, err
+	}
+	ns.takeoverBackoffs.Store(vol.VolumeId, time.Now().Add(takeoverBackoff))
+	glog.Warningf("volume %s: taking over the mount at %s failed, the mount service that holds it keeps it and the volume is left alone for %v: %v", vol.VolumeId, target, takeoverBackoff, err)
+	return nil, err
+}
+
+// takeOverStaging moves the staging mount of a volume that another mount
+// service holds to the current one, through the weed handover. On success the
+// current service holds the mount and the volume records it. The caller holds
+// the volume lock. It returns errTakeoverSkipped when it did not try, and the
+// reason when the takeover failed.
+func (ns *NodeServer) takeOverStaging(vol *Volume) error {
+	if !ns.takeoverEnabled() || vol.StagedPath == "" || !ns.stagedByOtherService(vol) || ns.inTakeoverBackoff(vol.VolumeId) || !ns.serviceHandsOver(vol.mountEndpoint) {
+		return errTakeoverSkipped
+	}
+	socket := GetLocalSocket(ns.Driver.volumeSocketDir, vol.VolumeId)
+	if err := probeHandover(socket); err != nil {
+		return errTakeoverSkipped
+	}
+	from := vol.mountEndpoint
+	unmounter, err := ns.takeOver(vol, vol.StagedPath, socket, func(m takeoverMounter) (Unmounter, error) {
+		return m.Takeover(vol.StagedPath)
+	}, vol.readOnly)
+	if err != nil {
+		return err
+	}
+	vol.unmounter, vol.adopted = unmounter, false
+	vol.mountEndpoint = ns.Driver.mountEndpoint
+	glog.Infof("volume %s: the mount service at %s took over the mount at %s from %q", vol.VolumeId, ns.Driver.mountEndpoint, vol.StagedPath, from)
+	if err := ns.saveMountState(vol); err != nil {
+		glog.Warningf("mount state: could not record the takeover of the staging mount of volume %s: %v", vol.VolumeId, err)
+	}
+	return nil
+}
+
+// takeOverPodMount is takeOverStaging for the pod mount at target, which the
+// mount state records for another mount service.
+func (ns *NodeServer) takeOverPodMount(vol *Volume, target string, pm *podMount) error {
+	if !ns.takeoverEnabled() || pm.mountEndpoint == ns.Driver.mountEndpoint || ns.inTakeoverBackoff(vol.VolumeId) || !ns.serviceHandsOver(pm.mountEndpoint) {
+		return errTakeoverSkipped
+	}
+	socket := GetLocalSocket(ns.Driver.volumeSocketDir, podMountName(vol.VolumeId, target))
+	if err := probeHandover(socket); err != nil {
+		return errTakeoverSkipped
+	}
+	// The arguments have to be those of the running mount, which are
+	// read-only if the volume or the pod's publish is.
+	readOnly := vol.readOnly
+	if publishRO, ok := vol.publishPaths.Load(target); ok && publishRO.(bool) {
+		readOnly = true
+	}
+	from := pm.mountEndpoint
+	unmounter, err := ns.takeOver(vol, target, socket, func(m takeoverMounter) (Unmounter, error) {
+		return m.TakeoverForPod(target)
+	}, readOnly)
+	if err != nil {
+		return err
+	}
+	pm.unmounter = unmounter
+	pm.mountEndpoint = ns.Driver.mountEndpoint
+	glog.Infof("volume %s: the mount service at %s took over the pod mount at %s from %s", vol.VolumeId, ns.Driver.mountEndpoint, target, from)
+	if err := ns.saveMountState(vol); err != nil {
+		glog.Warningf("mount state: could not record the takeover of the pod mount of volume %s at %s: %v", vol.VolumeId, target, err)
+	}
+	return nil
+}
+
+// startTakeoverLoop moves the mounts that the previous mount service still
+// holds to the current one, one at a time, every interval until stopCh
+// closes. It does nothing unless takeovers are on and a previous mount
+// service is named.
+func (ns *NodeServer) startTakeoverLoop(interval time.Duration) {
+	previous := ns.Driver.PreviousMountEndpoint
+	if !ns.Driver.MountTakeover || previous == "" || previous == ns.Driver.mountEndpoint {
+		return
+	}
+	ns.takeoverWg.Add(1)
+	go func() {
+		defer ns.takeoverWg.Done()
+		glog.Infof("mount takeover started: moving the mounts of the previous mount service %s to %s, one every %v", previous, ns.Driver.mountEndpoint, interval)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		idle := false
+		for {
+			select {
+			case <-ticker.C:
+				idle = ns.takeoverStep(idle)
+			case <-ns.stopCh:
+				return
+			}
+		}
+	}()
+}
+
+// takeoverStep runs one tick of the loop and returns whether the previous
+// mount service holds nothing now. The line that says so is logged when that
+// becomes true, not at every tick; wasIdle is the result of the tick before.
+func (ns *NodeServer) takeoverStep(wasIdle bool) (idle bool) {
+	idle = !ns.runTakeoverTick()
+	if idle && !wasIdle {
+		logf := ns.takeoverLogf
+		if logf == nil {
+			logf = glog.Infof
+		}
+		logf("the previous mount service %s holds no mounts on this node", ns.Driver.PreviousMountEndpoint)
+	}
+	return idle
+}
+
+// runTakeoverTick wraps takeoverTick with panic recovery, as the other
+// background loops do. A tick that panicked counts as one with mounts left.
+func (ns *NodeServer) runTakeoverTick() (held bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			glog.Errorf("mount takeover: recovered from panic: %v", r)
+			held = true
+		}
+	}()
+	return ns.takeoverTick()
+}
+
+// takeoverTick takes over at most one mount that another mount service holds,
+// and reports whether any such mount is left or may be left: one that was
+// just moved, one in a backoff or without an answering old weed, and a volume
+// that is busy with another request.
+func (ns *NodeServer) takeoverTick() (held bool) {
+	var ids []string
+	ns.volumes.Range(func(id, _ any) bool {
+		ids = append(ids, id.(string))
+		return true
+	})
+	sort.Strings(ids)
+	for _, id := range ids {
+		mutex := ns.getVolumeMutex(id)
+		if !mutex.TryLock() {
+			// A request on the volume is running; look again next tick.
+			held = true
+			continue
+		}
+		volumeHeld, moved := ns.takeoverVolume(id)
+		mutex.Unlock()
+		held = held || volumeHeld
+		if moved {
+			return true
+		}
+	}
+	return held
+}
+
+// takeoverVolume takes over the first mount of the volume that another mount
+// service holds. The caller holds the volume lock.
+func (ns *NodeServer) takeoverVolume(id string) (held, moved bool) {
+	tracked, ok := ns.volumes.Load(id)
+	if !ok {
+		return false, false
+	}
+	vol := tracked.(*Volume)
+	if vol.StagedPath != "" {
+		before := vol.mountEndpoint
+		if ns.stagedByOtherService(vol) {
+			held = true
+			if ns.takeOverStaging(vol) == nil {
+				return true, true
+			}
+		} else if vol.mountEndpoint != before {
+			// The current service holds the mount already, as after a
+			// restart in the middle of a takeover.
+			if err := ns.saveMountState(vol); err != nil {
+				glog.Warningf("mount state: could not record the staging mount of volume %s: %v", id, err)
+			}
+		}
+	}
+	var targets []string
+	vol.podMounts.Range(func(target, pm any) bool {
+		if pm.(*podMount).mountEndpoint != ns.Driver.mountEndpoint {
+			targets = append(targets, target.(string))
+		}
+		return true
+	})
+	sort.Strings(targets)
+	for _, target := range targets {
+		held = true
+		pm, ok := vol.podMounts.Load(target)
+		if !ok {
+			continue
+		}
+		if ns.takeOverPodMount(vol, target, pm.(*podMount)) == nil {
+			return true, true
+		}
+	}
+	return held, false
+}
