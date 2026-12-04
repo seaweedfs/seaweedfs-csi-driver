@@ -424,6 +424,27 @@ func TestTakeoverLoopWaitsForThePreviousServiceToHoldNothing(t *testing.T) {
 	}
 }
 
+// A mount of the previous service without a record is logged at once, also
+// while a tracked mount cannot move: the warning says why that service has to
+// stay.
+func TestTakeoverLoopLogsAnUntrackedMountWhileOthersAreHeld(t *testing.T) {
+	_, ns, _, _, _, _ := previousSetup(t)
+	// A pod mount whose weed has no handover socket: it cannot move.
+	ns.podMountsForTest(stagedVolumeID, "late", ns.Driver.PreviousMountEndpoint)
+	honest := honestPreviousService(ns)
+	untracked := mountmanager.ListedMount{VolumeID: "unknown", TargetPath: "/var/lib/kubelet/plugins/y/globalmount"}
+	ns.listMountsFn = func(endpoint string) ([]mountmanager.ListedMount, error) {
+		mounts, _ := honest(endpoint)
+		return append(mounts, untracked), nil
+	}
+	if idle := ns.takeoverStep(false); idle {
+		t.Fatal("idle while mounts are held")
+	}
+	if _, ok := ns.untrackedLogged.Load(untracked.TargetPath); !ok {
+		t.Fatal("the mount without a record was not logged while others are held")
+	}
+}
+
 // A staging mount that another service is recorded for counts as held while
 // the current service cannot say whether it holds it.
 func TestTakeoverLoopCountsAnUnansweredOwnerAsHeld(t *testing.T) {
