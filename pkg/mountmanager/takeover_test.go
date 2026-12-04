@@ -277,6 +277,18 @@ func TestTakeoverTimeoutLeavesChildRunningAndTracked(t *testing.T) {
 	if !entry.process.takingOver.Load() {
 		t.Error("the timed out child is no longer marked as taking over")
 	}
+	// The child does not hold the mount yet: the old weed may still serve it.
+	if resp, err := f.m.Mounted(&MountedRequest{VolumeID: "vol", TargetPath: f.target}); err != nil || resp.Mounted {
+		t.Errorf("mounted = %+v, %v while the takeover is unfinished", resp, err)
+	}
+	for name, request := range map[string]func(*MountRequest) (*MountResponse, error){"takeover": f.m.Takeover, "mount": f.m.Mount} {
+		if _, err := request(f.req); err == nil || !strings.Contains(err.Error(), "still in progress") {
+			t.Errorf("a %s while the takeover is unfinished: %v, want it refused", name, err)
+		}
+	}
+	if list, err := f.m.List(&ListRequest{}); err != nil || len(list.Mounts) != 1 {
+		t.Errorf("list = %+v, %v; the unfinished takeover is the service's to finish", list, err)
+	}
 	if n := f.unmounts(); n != 0 {
 		t.Errorf("unmounted %d times", n)
 	}
@@ -402,5 +414,27 @@ func TestTakeoverThatTimedOutAndSucceedsLaterLosesTheMark(t *testing.T) {
 			t.Fatal("the process kept its takeover mark after it took the mount over")
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+	if resp, err := f.m.Mounted(&MountedRequest{VolumeID: "vol", TargetPath: f.target}); err != nil || !resp.Mounted {
+		t.Errorf("mounted = %+v, %v after the late takeover", resp, err)
+	}
+}
+
+// List names the mounts of the live processes, and not those that exited.
+func TestManagerListsTheMountsOfLiveProcesses(t *testing.T) {
+	exited := &weedMountProcess{exited: make(chan struct{}), done: make(chan struct{})}
+	close(exited.exited)
+	m := &Manager{mounts: map[string]*mountEntry{
+		"/b": {volumeID: "v2", process: &weedMountProcess{exited: make(chan struct{}), done: make(chan struct{})}},
+		"/a": {volumeID: "v1", process: &weedMountProcess{exited: make(chan struct{}), done: make(chan struct{})}},
+		"/c": {volumeID: "v3", process: exited},
+	}}
+	list, err := m.List(&ListRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []ListedMount{{VolumeID: "v1", TargetPath: "/a"}, {VolumeID: "v2", TargetPath: "/b"}}
+	if fmt.Sprint(list.Mounts) != fmt.Sprint(want) {
+		t.Fatalf("list %v, want %v", list.Mounts, want)
 	}
 }

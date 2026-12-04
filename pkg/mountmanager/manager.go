@@ -106,6 +106,9 @@ func (m *Manager) Mount(req *MountRequest) (*MountResponse, error) {
 			if entry.volumeID != req.VolumeID {
 				return nil, fmt.Errorf("target %s is already mounted by volume %s", target, entry.volumeID)
 			}
+			if entry.process.takingOver.Load() {
+				return nil, errTakeoverInProgress(target, entry)
+			}
 			glog.Infof("volume %s already mounted at %s", req.VolumeID, target)
 			return &MountResponse{LocalSocket: entry.localSocket}, nil
 		}
@@ -290,8 +293,35 @@ func (m *Manager) Mounted(req *MountedRequest) (*MountedResponse, error) {
 	case <-entry.process.exited:
 		return &MountedResponse{}, nil
 	default:
-		return &MountedResponse{Mounted: true}, nil
+		// A process that is still taking over does not serve the mount
+		// yet: the process it takes it from may still do.
+		return &MountedResponse{Mounted: !entry.process.takingOver.Load()}, nil
 	}
+}
+
+// List returns the mounts the service holds: those of its weed mount processes
+// that are alive, a process still taking a mount over included, since the
+// service holds it either way once that ends.
+func (m *Manager) List(*ListRequest) (*ListResponse, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	resp := &ListResponse{Mounts: []ListedMount{}}
+	for target, entry := range m.mounts {
+		select {
+		case <-entry.process.exited:
+			continue
+		default:
+		}
+		resp.Mounts = append(resp.Mounts, ListedMount{VolumeID: entry.volumeID, TargetPath: target})
+	}
+	slices.SortFunc(resp.Mounts, func(a, b ListedMount) int { return strings.Compare(a.TargetPath, b.TargetPath) })
+	return resp, nil
+}
+
+// errTakeoverInProgress is the answer to a request for a target that a
+// process of the service is still taking over.
+func errTakeoverInProgress(target string, entry *mountEntry) error {
+	return fmt.Errorf("a takeover of %s (weed mount pid %d) is still in progress", target, entry.process.cmd.Process.Pid)
 }
 
 func (m *Manager) getMount(target string) *mountEntry {
