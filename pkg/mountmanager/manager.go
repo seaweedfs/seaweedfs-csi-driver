@@ -295,7 +295,10 @@ func (m *Manager) Mounted(req *MountedRequest) (*MountedResponse, error) {
 	default:
 		// A process that is still taking over does not serve the mount
 		// yet: the process it takes it from may still do.
-		return &MountedResponse{Mounted: !entry.process.takingOver.Load()}, nil
+		if entry.process.takingOver.Load() {
+			return &MountedResponse{TakingOver: true}, nil
+		}
+		return &MountedResponse{Mounted: true}, nil
 	}
 }
 

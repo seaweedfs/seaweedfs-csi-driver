@@ -88,6 +88,10 @@ type NodeServer struct {
 	// isMountPointFn reports whether a path is a mount point (injectable for tests).
 	isMountPointFn func(path string) (bool, error)
 
+	// takeoverPendingFn asks the current mount service whether a takeover of
+	// the mount at a target is still in progress (injectable for tests; nil
+	// asks the service).
+	takeoverPendingFn func(volumeID, targetPath string) (bool, error)
 	// mountedFn asks the current mount service whether it holds a mount of
 	// a volume at a target (injectable for tests).
 	mountedFn func(volumeID, targetPath string) (bool, error)
@@ -482,6 +486,13 @@ func (ns *NodeServer) publish(vol *Volume, stagingPath, targetPath string, readO
 // mount whose service is gone is dead, and recovery stages the volume again.
 func (ns *NodeServer) canRestage(vol *Volume) bool {
 	if vol.mountEndpoint == "" || ns.stagingMountInUse(vol) {
+		return false
+	}
+	// A takeover of the staging mount that the current service has not
+	// finished would refuse the new mount, after the old one was stopped.
+	// A service that cannot be asked, or predates the answer, holds none.
+	if pending, err := ns.takeoverPendingAtCurrent(vol.VolumeId, vol.StagedPath); err == nil && pending {
+		glog.Infof("volume %s: the current mount service is still taking over the mount at %s, leaving it", vol.VolumeId, vol.StagedPath)
 		return false
 	}
 	client, err := mountmanager.NewClient(vol.mountEndpoint)

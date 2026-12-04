@@ -278,8 +278,8 @@ func TestTakeoverTimeoutLeavesChildRunningAndTracked(t *testing.T) {
 		t.Error("the timed out child is no longer marked as taking over")
 	}
 	// The child does not hold the mount yet: the old weed may still serve it.
-	if resp, err := f.m.Mounted(&MountedRequest{VolumeID: "vol", TargetPath: f.target}); err != nil || resp.Mounted {
-		t.Errorf("mounted = %+v, %v while the takeover is unfinished", resp, err)
+	if resp, err := f.m.Mounted(&MountedRequest{VolumeID: "vol", TargetPath: f.target}); err != nil || resp.Mounted || !resp.TakingOver {
+		t.Errorf("mounted = %+v, %v while the takeover is unfinished, want not mounted and taking over", resp, err)
 	}
 	for name, request := range map[string]func(*MountRequest) (*MountResponse, error){"takeover": f.m.Takeover, "mount": f.m.Mount} {
 		if _, err := request(f.req); err == nil || !strings.Contains(err.Error(), "still in progress") {

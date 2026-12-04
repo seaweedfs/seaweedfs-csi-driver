@@ -36,6 +36,10 @@ type MountedRequest struct {
 // the volume at the target.
 type MountedResponse struct {
 	Mounted bool `json:"mounted"`
+	// TakingOver is set while a weed mount process of the service is still
+	// taking the mount at the target over (Mounted is false then): the
+	// target is not the service's yet, and not free either.
+	TakingOver bool `json:"takingOver,omitempty"`
 }
 
 // ListRequest asks for the mounts the service holds.
