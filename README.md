@@ -236,6 +236,34 @@ for the warning about a mount that the previous service holds and the node
 plugin has no record of (for example without `--mountStateDir`): such a mount
 is not moved, and the old service has to stay until it ends.
 
+### Moving mounts to another weed in place
+
+A mount service can also move the mounts it holds to another `weed` binary
+without a second service. It runs the file that `--weedBinary` names, with
+symlinks resolved, and looks at that file every 10 seconds. To change the
+weed, point a symlink at another complete weed (create the new link under a
+temporary name and rename it over the old one), or replace the file the same
+way. A mount whose weed runs another file than the current one is moved
+through the handover described above: the service starts the new weed with the
+mount's own arguments, the new weed takes the mount over, and the old weed
+exits. The pause is a few milliseconds, and open files, locks and working
+directories carry on.
+
+  - One mount is moved per 10 seconds, the first by target path.
+  - If the running weed refuses, the new one exits and the old one keeps
+    serving; that mount is tried again after 10 minutes.
+  - A mount whose weed has no handover keeps its weed and is not asked; the
+    service logs that once.
+  - The cache of the new weed starts empty.
+  - Both weeds run in the mount service pod for a moment, which counts against
+    its memory limit.
+  - `/list` shows the binary that serves each mount, and the one a new mount
+    would run.
+
+With the default `--weedBinary=weed`, a file that does not change, nothing is
+moved. A new build of the mount service itself still needs a second
+DaemonSet, as described above.
+
 # Testing
 
 1. Create a persistent volume claim for 5GiB with name `seaweedfs-csi-pvc` and storage class `seaweedfs-storage`. The requested size is applied as a quota to the SeaweedFS collection used by the mount.
