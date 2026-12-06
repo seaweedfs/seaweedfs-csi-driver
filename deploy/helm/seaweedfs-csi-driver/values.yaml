@@ -161,6 +161,12 @@ mountService:
     allowPrivilegeEscalation: true
   # Use OnDelete strategy since mount service is not yet resilient to its own restarts.
   # This allows manual, controlled updates to prevent automated disruption of active mounts.
+  # The weed of a new image still reaches running mounts: the node plugin pods
+  # copy /usr/bin/weed of this image into bin/ of hostPath on the node and
+  # point bin/weed there at it (a mount service pod does so only when no
+  # complete weed is staged), and the mount service moves its mounts to that
+  # weed through the weed handover. A new build of the mount service itself
+  # needs its pods replaced.
   updateStrategy:
     type: OnDelete
   affinity: {}
@@ -235,8 +241,10 @@ node:
   # that service and replaces it once no pod uses it. Needs a csi image that
   # knows --previousMountEndpoint.
   previousMountEndpoint: ""
-  # When seaweedfs-csi-driver-node pod on node is recreated, all pods on same node using seaweed-csi PV will stop working.
-  # For safe update set updateStrategy.type: OnDelete and manually move pods who use seaweed-csi PV, then delete  seaweedfs-csi-driver-node damonset pod
+  # Replacing a node plugin pod leaves the mounts running: they belong to the
+  # mount service. A replaced pod stages the weed of mountService.image on its
+  # node, and the mount service there then moves its mounts to that weed, one
+  # every 10 seconds, also after the pod is ready.
   updateStrategy:
     type: RollingUpdate
     rollingUpdate:
