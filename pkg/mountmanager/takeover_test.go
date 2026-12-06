@@ -31,7 +31,9 @@ func TestMain(m *testing.M) {
 		runFakeWeed(mode)
 		os.Exit(0)
 	}
-	os.Exit(m.Run())
+	code := m.Run()
+	removeWeedCopies()
+	os.Exit(code)
 }
 
 func runFakeWeed(mode string) {

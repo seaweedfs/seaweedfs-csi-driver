@@ -49,11 +49,17 @@ type ListRequest struct{}
 type ListedMount struct {
 	VolumeID   string `json:"volumeId"`
 	TargetPath string `json:"targetPath"`
+	// WeedBinary is the file that the weed mount process serving the mount
+	// runs: the resolved path, after symlinks.
+	WeedBinary string `json:"weedBinary,omitempty"`
 }
 
 // ListResponse lists the mounts the service holds.
 type ListResponse struct {
 	Mounts []ListedMount `json:"mounts"`
+	// WeedBinary is the file that a new weed mount process would run now.
+	// It is empty when the weed binary cannot be found.
+	WeedBinary string `json:"weedBinary,omitempty"`
 }
 
 // ErrorResponse is returned when the mount service encounters a failure.
