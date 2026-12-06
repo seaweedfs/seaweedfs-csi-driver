@@ -203,9 +203,10 @@ func (m *Manager) reclaimResources(req *MountRequest) error {
 }
 
 // watchProcessExit settles the entry at target once process, which was its
-// process, has finished exiting. If the entry has a live successor and process
-// handed the mount over, the successor becomes the entry's process; otherwise
-// the entry is removed. It takes the locks that change an entry's process, so
+// process, has finished exiting. If the entry has a live successor, process
+// handed the mount over, and the successor listens on the handover socket, the
+// successor becomes the entry's process; without a live successor the entry
+// is removed. It takes the locks that change an entry's process, so
 // it acts on a consistent entry, and it is safe to run concurrently with
 // Unmount: if Unmount has removed the entry, replaced it with a fresh mount, or
 // a replacement has moved the mount to another process, the identity checks
@@ -220,20 +221,28 @@ func (m *Manager) watchProcessExit(target string, entry *mountEntry, process *we
 	defer targetLock.Unlock()
 
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.mounts[target] != entry || entry.process != process {
+		m.mu.Unlock()
 		return
 	}
 	if s := liveSuccessor(entry); s != nil {
-		// A process that died without handing the mount over leaves it to
-		// the successor, which serves it once it listens on the handover
-		// socket, or ends the entry when it exits (see watchLateReplace).
-		if process.handedOver {
-			m.promote(target, entry, s)
+		m.mu.Unlock()
+		// The successor becomes the process once it listens on the handover
+		// socket: a process judged to have handed the mount over by a statfs
+		// that timed out may not have. Otherwise the move settles it, or
+		// dropSuccessor ends the entry once it exits. The socket is asked
+		// without m.mu, which every request takes.
+		if process.handedOver && servesHandover(s) {
+			m.mu.Lock()
+			if m.mounts[target] == entry && entry.process == process && entry.successor == s {
+				m.promote(target, entry, s)
+			}
+			m.mu.Unlock()
 		}
 		return
 	}
 	delete(m.mounts, target)
+	m.mu.Unlock()
 	glog.Infof("removed mount entry for volume %s at %s after weed mount process exited", entry.volumeID, target)
 }
 
@@ -754,6 +763,12 @@ func (p *weedMountProcess) servedByAnother(exitErr error) bool {
 		statfs, wait = statfsFn, statfsTimeout
 	}
 	return exitErr == nil && liveMount(p.target, statfs, wait)
+}
+
+// servesHandover reports whether process listens on its handover socket.
+func servesHandover(process *weedMountProcess) bool {
+	listener, err := handoverListenerPid(process.handoverSocket)
+	return err == nil && listener == process.cmd.Process.Pid
 }
 
 // answersHandover reports whether a weed mount listens on the handover socket.

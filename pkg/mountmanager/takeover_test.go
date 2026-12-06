@@ -29,6 +29,10 @@ import (
 //     from whoever listens on it, as a weed mount that takes a mount over
 //     does, serve it, and exit with status 0 once another process has taken
 //     it over from them;
+//   - handoverslow: the same, but it exits 500 ms after another process has
+//     taken the socket over;
+//   - handoverstay: the same, but it does not exit when another process has
+//     taken the socket over, only when it is told to stop;
 //   - nohandover: a weed without the handover; it exits with status 0;
 //   - slowhelp: a weed whose help takes 2 s; it exits with status 0;
 //   - hanghelp: a weed whose help hangs for 2 s after it named the handover
@@ -92,7 +96,7 @@ func runFakeWeed(mode string) {
 			}
 		}()
 		waitForSignal()
-	case "handover", "handoverlate":
+	case "handover", "handoverlate", "handoverslow", "handoverstay":
 		if mode == "handoverlate" {
 			time.Sleep(2 * time.Second)
 		}
@@ -113,14 +117,19 @@ func runFakeWeed(mode string) {
 			}
 		}()
 		own, _ := os.Stat(path)
-		go func() {
-			for {
-				time.Sleep(20 * time.Millisecond)
-				if cur, err := os.Stat(path); err != nil || !os.SameFile(own, cur) {
-					os.Exit(0)
+		if mode != "handoverstay" {
+			go func() {
+				for {
+					time.Sleep(20 * time.Millisecond)
+					if cur, err := os.Stat(path); err != nil || !os.SameFile(own, cur) {
+						if mode == "handoverslow" {
+							time.Sleep(500 * time.Millisecond)
+						}
+						os.Exit(0)
+					}
 				}
-			}
-		}()
+			}()
+		}
 		waitForSignal()
 	case "exitlate":
 		time.Sleep(500 * time.Millisecond)

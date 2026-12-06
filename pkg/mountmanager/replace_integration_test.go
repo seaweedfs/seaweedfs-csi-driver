@@ -102,6 +102,9 @@ func TestIntegrationReplaceMovesALiveMountToAnotherWeed(t *testing.T) {
 	if _, err := m.Mount(req); err != nil {
 		t.Fatalf("mount: %v", err)
 	}
+	// The weeds stop even when the test fails. Cleanups run last first, so
+	// this runs after the workers are stopped by the one registered below.
+	t.Cleanup(func() { m.Unmount(&UnmountRequest{VolumeID: "vol", TargetPath: target}) })
 	before := mountID(t, target)
 	old := m.getMount(target).process
 	oldPid := old.cmd.Process.Pid

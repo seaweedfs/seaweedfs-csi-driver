@@ -23,6 +23,11 @@ var weedReplaceInterval = 10 * time.Second
 // alone.
 var weedReplaceBackoff = 10 * time.Minute
 
+// predecessorExitTimeout bounds how long a move waits for the weed it took the
+// mount from to finish exiting. weed exits as soon as it has handed the mount
+// over.
+var predecessorExitTimeout = 30 * time.Second
+
 var (
 	// errNoHandover is the answer for a mount whose weed does not answer on
 	// its handover socket: it cannot be moved, and nothing is started for it.
@@ -148,12 +153,34 @@ func (m *Manager) replace(target string, expected *weedMountProcess, binary stri
 			m.dropSuccessor(target, entry, successor)
 		default:
 			// Timed out. The successor stays tracked: it may be past go.
-			go m.watchLateReplace(target, entry, successor, lateTakeoverPollInterval)
+			go m.watchLateReplace(target, entry, expected, successor, lateTakeoverPollInterval, predecessorExitTimeout)
 		}
 		return fmt.Errorf("moving the mount of volume %s at %s to %s: %w", entry.volumeID, target, successor.binary, err)
 	}
+	awaitPredecessor(expected, predecessorExitTimeout)
 	m.settleServing(target, entry, successor)
 	return nil
+}
+
+// awaitPredecessor waits until previous, the weed a move took the mount from,
+// has finished exiting, and stops it if it has not within timeout of the
+// successor serving the mount. A weed that has handed its mount over leaves it
+// alone when it is stopped: its interrupt handlers skip the unmount then. The
+// exit handling of previous unmounts the target if it finds nobody serving it.
+// The successor becomes the entry's process only after that has run: an
+// Unmount could then stop the successor and a Mount start a fresh weed at the
+// target, which that handling would detach. The replacement loop, which moves
+// one mount at a time, waits meanwhile.
+func awaitPredecessor(previous *weedMountProcess, timeout time.Duration) {
+	select {
+	case <-previous.done:
+		return
+	case <-time.After(timeout):
+	}
+	glog.Warningf("weed mount (pid: %d) has not exited %v after its successor took the mount at %s over; stopping it", previous.cmd.Process.Pid, timeout, previous.target)
+	if err := previous.stop(); err != nil {
+		glog.Warningf("stopping weed mount (pid: %d): %v", previous.cmd.Process.Pid, err)
+	}
 }
 
 // startSuccessor starts the successor of the mount at target for replace,
@@ -220,7 +247,9 @@ func (m *Manager) promote(target string, entry *mountEntry, successor *weedMount
 
 // settleServing makes the successor the entry's process now that it serves the
 // mount, unless the exit of the old process has done that already, or the
-// mount has been unmounted meanwhile.
+// mount has been unmounted meanwhile. An old process that has not finished
+// exiting is left to its exit handling (watchProcessExit), which promotes the
+// successor once it has run.
 func (m *Manager) settleServing(target string, entry *mountEntry, successor *weedMountProcess) {
 	volumeLock := m.volumeLocks.get(entry.volumeID)
 	volumeLock.Lock()
@@ -230,8 +259,15 @@ func (m *Manager) settleServing(target string, entry *mountEntry, successor *wee
 	defer targetLock.Unlock()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.mounts[target] == entry && entry.successor == successor {
+	if m.mounts[target] != entry || entry.successor != successor {
+		return
+	}
+	select {
+	case <-entry.process.done:
 		m.promote(target, entry, successor)
+	default:
+		glog.Warningf("weed mount (pid: %d) that the mount at %s moved from has not exited; its successor (pid: %d) serves the mount and becomes its process when it does",
+			entry.process.cmd.Process.Pid, target, successor.cmd.Process.Pid)
 	}
 }
 
@@ -260,11 +296,11 @@ func (m *Manager) dropSuccessor(target string, entry *mountEntry, successor *wee
 }
 
 // watchLateReplace settles a successor whose takeover timed out: it becomes
-// the entry's process once it serves the handover socket, and it is dropped
-// once it has exited. It stops when the entry no longer has it as successor.
-// It gets the interval from its caller: it can outlive the request, and a test
-// sets the package variable.
-func (m *Manager) watchLateReplace(target string, entry *mountEntry, successor *weedMountProcess, interval time.Duration) {
+// the entry's process once it serves the handover socket and previous has
+// exited, and it is dropped once it has exited. It stops when the entry no
+// longer has it as successor. It gets the interval and the exit timeout from
+// its caller: it can outlive the request, and tests set the package variables.
+func (m *Manager) watchLateReplace(target string, entry *mountEntry, previous, successor *weedMountProcess, interval, exitTimeout time.Duration) {
 	pid := successor.cmd.Process.Pid
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -277,6 +313,7 @@ func (m *Manager) watchLateReplace(target string, entry *mountEntry, successor *
 		case <-ticker.C:
 		}
 		if listener, err := handoverListenerPid(successor.handoverSocket); err == nil && listener == pid {
+			awaitPredecessor(previous, exitTimeout)
 			m.settleServing(target, entry, successor)
 			return
 		}
