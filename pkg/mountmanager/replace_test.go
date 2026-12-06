@@ -427,6 +427,38 @@ func TestReplaceLateSuccessStopsAPredecessorThatDoesNotExit(t *testing.T) {
 	}
 }
 
+// While a move waits for the old weed to exit, a successor that took the mount
+// over and then exited leaves the mount without a server: Mount and Mounted do
+// not report it as mounted until the exit of the old weed settles the entry.
+// The entry is put in that state directly: the old weed does not exit after
+// the handover, and the successor is killed once it serves.
+func TestMountDoesNotReportAMountWhoseSuccessorDiedDuringTheWait(t *testing.T) {
+	f := newReplaceFixture(t, "handoverstay")
+	old, _ := f.state(f.target)
+	pointLink(t, f.link, weedCopy(t, "b"))
+	binary, info, err := resolveWeedBinary(f.m.weedBinary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(fakeWeedModeEnv, "handover")
+	_, successor, err := f.m.startSuccessor(f.target, old, binary, info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the successor serves the mount", func() bool { return servesHandover(successor) })
+	successor.cmd.Process.Kill()
+	<-successor.done
+
+	if _, err := f.m.Mount(f.req); err == nil {
+		t.Error("Mount answered that the volume is mounted while nothing serves the mount")
+	}
+	if resp, err := f.m.Mounted(&MountedRequest{VolumeID: "vol", TargetPath: f.target}); err != nil || resp.Mounted {
+		t.Errorf("mounted = %+v, %v", resp, err)
+	}
+	old.stop()
+	eventually(t, "the exit of the old weed settles the entry", func() bool { p, _ := f.state(f.target); return p == nil })
+}
+
 // A predecessor judged to have handed the mount over because its mount still
 // answered statfs, while the successor does not listen on the handover socket,
 // does not make the successor the process: it has not taken the mount over.

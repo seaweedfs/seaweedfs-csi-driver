@@ -120,6 +120,12 @@ func (m *Manager) Mount(req *MountRequest) (*MountResponse, error) {
 			if entry.process.takingOver.Load() {
 				return nil, errTakeoverInProgress(target, entry.process)
 			}
+			// A successor that exited during a move may have taken the mount
+			// over first, and then nothing serves it until the exit of the old
+			// weed settles the entry.
+			if entry.successor != nil && liveSuccessor(entry) == nil {
+				return nil, errTakeoverInProgress(target, entry.process)
+			}
 			glog.Infof("volume %s already mounted at %s", req.VolumeID, target)
 			return &MountResponse{LocalSocket: entry.localSocket}, nil
 		}
@@ -366,6 +372,11 @@ func (m *Manager) Mounted(req *MountedRequest) (*MountedResponse, error) {
 		// A process that is still taking over does not serve the mount
 		// yet: the process it takes it from may still do.
 		if entry.process.takingOver.Load() {
+			return &MountedResponse{TakingOver: true}, nil
+		}
+		// A successor that exited during a move may have taken the mount over
+		// first; the exit of the old weed settles the entry.
+		if entry.successor != nil && liveSuccessor(entry) == nil {
 			return &MountedResponse{TakingOver: true}, nil
 		}
 		return &MountedResponse{Mounted: true}, nil
