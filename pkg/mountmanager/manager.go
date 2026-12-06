@@ -304,7 +304,8 @@ func (m *Manager) Mounted(req *MountedRequest) (*MountedResponse, error) {
 
 // List returns the mounts the service holds: those of its weed mount processes
 // that are alive, a process still taking a mount over included, since the
-// service holds it either way once that ends.
+// service holds it either way once that ends. It also names the weed binary
+// each of them runs and the one a new mount would run.
 func (m *Manager) List(*ListRequest) (*ListResponse, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -315,9 +316,12 @@ func (m *Manager) List(*ListRequest) (*ListResponse, error) {
 			continue
 		default:
 		}
-		resp.Mounts = append(resp.Mounts, ListedMount{VolumeID: entry.volumeID, TargetPath: target})
+		resp.Mounts = append(resp.Mounts, ListedMount{VolumeID: entry.volumeID, TargetPath: target, WeedBinary: entry.process.binary})
 	}
 	slices.SortFunc(resp.Mounts, func(a, b ListedMount) int { return strings.Compare(a.TargetPath, b.TargetPath) })
+	if binary, _, err := resolveWeedBinary(m.weedBinary); err == nil {
+		resp.WeedBinary = binary
+	}
 	return resp, nil
 }
 
@@ -488,6 +492,12 @@ type weedMountProcess struct {
 	statfsWait time.Duration
 	// tail keeps the last lines the process wrote. It can be nil.
 	tail *outputTail
+	// binary is the file the process was started from, with symlinks
+	// resolved, and binaryInfo its file info, for os.SameFile. They are
+	// those of the file that was executed, even if a symlink was changed
+	// while the process started.
+	binary     string
+	binaryInfo os.FileInfo
 }
 
 // weedOutputWaitDelay bounds how long Wait keeps reading the output pipes
@@ -526,13 +536,36 @@ func startWeedMountProcess(command string, args []string, target string, volumeI
 	return process, nil
 }
 
-// spawnWeedMount starts a weed mount process and the goroutine that waits for
-// it. takingOver is set before the process runs, so that no exit of it can
-// be taken for the exit of the process that serves the mount.
-func spawnWeedMount(command string, args []string, target string, volumeID string, localSocket string, takingOver bool) (*weedMountProcess, error) {
-	cmd, output := newWeedCommand(command, args, volumeID)
+// resolveWeedBinary returns the file that command names: a name without a
+// slash is looked up in PATH, and symlinks are resolved.
+func resolveWeedBinary(command string) (string, os.FileInfo, error) {
+	path, err := exec.LookPath(command)
+	if err != nil {
+		return "", nil, err
+	}
+	if path, err = filepath.EvalSymlinks(path); err != nil {
+		return "", nil, err
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return "", nil, err
+	}
+	return path, info, nil
+}
 
-	glog.V(0).Infof("[%s] Starting weed mount: %s %s", volumeID, command, strings.Join(args, " "))
+// spawnWeedMount starts a weed mount process and the goroutine that waits for
+// it. The process runs the file that command resolves to, and keeps command as
+// its name. takingOver is set before the process runs, so that no exit of it
+// can be taken for the exit of the process that serves the mount.
+func spawnWeedMount(command string, args []string, target string, volumeID string, localSocket string, takingOver bool) (*weedMountProcess, error) {
+	binary, info, err := resolveWeedBinary(command)
+	if err != nil {
+		return nil, fmt.Errorf("starting weed mount: %w", err)
+	}
+	cmd, output := newWeedCommand(command, args, volumeID)
+	cmd.Path = binary
+
+	glog.V(0).Infof("[%s] Starting weed mount: %s (%s) %s", volumeID, command, binary, strings.Join(args, " "))
 
 	process := &weedMountProcess{
 		cmd:    cmd,
@@ -541,6 +574,9 @@ func spawnWeedMount(command string, args []string, target string, volumeID strin
 		exited: make(chan struct{}),
 		done:   make(chan struct{}),
 		tail:   output[0].outTail,
+
+		binary:     binary,
+		binaryInfo: info,
 	}
 	if localSocket != "" {
 		process.handoverSocket = HandoverSocketPath(localSocket)
