@@ -1,10 +1,12 @@
 package mountmanager
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"slices"
 	"strings"
 	"sync"
@@ -37,44 +39,130 @@ type replaceKey struct {
 	process *weedMountProcess
 }
 
+// handoverHelpTimeout bounds the run of `weed mount -h` that tells whether a
+// weed binary has the handover.
+var handoverHelpTimeout = 10 * time.Second
+
 // replaceState is what the replacement loop remembers between its passes.
 type replaceState struct {
 	replaceMu      sync.Mutex
 	backoff        map[replaceKey]time.Time
 	noHandover     map[*weedMountProcess]bool
 	lastResolveErr string
+	// handoverOf is whether the last weed binary that was asked has the
+	// handover.
+	handoverOf   handoverAnswer
+	lastProbeErr string
+}
+
+// handoverAnswer is whether the weed binary at path, as the file it was, has
+// the handover.
+type handoverAnswer struct {
+	path string
+	info os.FileInfo
+	ok   bool
+}
+
+// sameBinary reports whether two file infos are of the same unchanged file:
+// the file identity, the size and the modification time are compared, since a
+// file that was removed can give its inode number to the next one.
+func sameBinary(a, b os.FileInfo) bool {
+	return os.SameFile(a, b) && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime())
 }
 
 // outdated reports whether the process runs another file than the one that a
-// binary resolves to now. The path, the file identity, the size and the
-// modification time are all compared: a file that was removed can give its
-// inode number to the next one. A process without a recorded file is never
-// outdated.
+// binary resolves to now: another path, or another or a changed file. A
+// process without a recorded file is never outdated.
 func (p *weedMountProcess) outdated(path string, info os.FileInfo) bool {
 	if p.binaryInfo == nil {
 		return false
 	}
-	return p.binary != path || !os.SameFile(p.binaryInfo, info) ||
-		p.binaryInfo.Size() != info.Size() || !p.binaryInfo.ModTime().Equal(info.ModTime())
+	return p.binary != path || !sameBinary(p.binaryInfo, info)
 }
 
-// replace moves the mount at target to a new weed mount process of the binary
-// that --weedBinary names now. The new process takes the mount over from the
-// running one through the weed handover, like a process that Takeover starts,
-// but the mount stays in the service's entry: the new process becomes its
-// successor, and its process once the takeover has succeeded. If the new
-// process exits first, the old one keeps serving, and if the time is up the
-// successor stays tracked, as a takeover that timed out does, and
+// binaryHasHandover reports whether the weed binary at path, the file that info
+// describes, can take a live mount over. A weed without the handover, started
+// on a live mount, mounts it anew instead: it unmounts the target and binds
+// the local socket of the weed that serves it. Every weed with the handover
+// names the handover socket in the help of its mount command, so that help is
+// asked, once per file. A help that did not run to its end is asked again on
+// the next pass. The caller holds replaceMu.
+func (m *Manager) binaryHasHandover(path string, info os.FileInfo) bool {
+	if a := m.handoverOf; a.path == path && a.info != nil && sameBinary(a.info, info) {
+		return a.ok
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), handoverHelpTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, path, "mount", "-h")
+	cmd.WaitDelay = time.Second
+	out, err := cmd.CombinedOutput()
+	// The help ends with a non-zero status. A run that timed out, did not
+	// start or was killed by a signal tells nothing, whatever it printed.
+	var exitErr *exec.ExitError
+	exited := errors.As(err, &exitErr)
+	if ctx.Err() != nil || (err != nil && !exited) || (exited && !exitErr.Exited()) {
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		}
+		if msg := err.Error(); msg != m.lastProbeErr {
+			m.lastProbeErr = msg
+			glog.Warningf("asking the weed binary %s whether it has the mount handover failed: %v; asking again on the next pass", path, err)
+		}
+		return false
+	}
+	m.lastProbeErr = ""
+	ok := bytes.Contains(out, []byte(".handover.sock"))
+	if !ok {
+		glog.Warningf("the weed binary %s has no mount handover (its mount help names no handover socket): running mounts keep their weed, new mounts start this one", path)
+	}
+	m.handoverOf = handoverAnswer{path: path, info: info, ok: ok}
+	return ok
+}
+
+// replace moves the mount at target, which the process expected serves, to a
+// new weed mount process of binary, the file that --weedBinary resolves to,
+// as the caller found it with info. The caller has made sure that binary has
+// the handover. The new process takes the mount over from the running one
+// through the weed handover, like a process that Takeover starts, but the
+// mount stays in the service's entry: the new process becomes its successor,
+// and its process once it serves the mount. The locks of the mount are not
+// held while the new process takes the mount over, which lasts as long as the
+// old weed's flush: requests for the volume are answered meanwhile, and the
+// entry's successor keeps fresh mounts and other moves of the target away.
+// If the new process exits first, the old one keeps serving, and if the time
+// is up the successor stays tracked, as a takeover that timed out does, and
 // watchLateReplace settles it.
 //
 // A mount whose weed does not answer on its handover socket is not asked;
-// that is errNoHandover. A mount that is not to be replaced, because it
-// changed since the caller looked or runs the current binary, gives
-// errNotReplaceable.
-func (m *Manager) replace(target string) error {
+// that is errNoHandover. A mount that is not to be replaced, because another
+// process serves it now or it runs binary already, gives errNotReplaceable.
+func (m *Manager) replace(target string, expected *weedMountProcess, binary string, info os.FileInfo) error {
+	entry, successor, err := m.startSuccessor(target, expected, binary, info)
+	if err != nil {
+		return err
+	}
+	if err := waitForTakeover(successor, successor.handoverSocket); err != nil {
+		select {
+		case <-successor.exited:
+			<-successor.done
+			m.dropSuccessor(target, entry, successor)
+		default:
+			// Timed out. The successor stays tracked: it may be past go.
+			go m.watchLateReplace(target, entry, successor, lateTakeoverPollInterval)
+		}
+		return fmt.Errorf("moving the mount of volume %s at %s to %s: %w", entry.volumeID, target, successor.binary, err)
+	}
+	m.settleServing(target, entry, successor)
+	return nil
+}
+
+// startSuccessor starts the successor of the mount at target for replace,
+// under the locks of the mount, once it has checked that the move is still
+// wanted, and records it in the entry.
+func (m *Manager) startSuccessor(target string, expected *weedMountProcess, binary string, info os.FileInfo) (*mountEntry, *weedMountProcess, error) {
 	entry := m.getMount(target)
 	if entry == nil {
-		return fmt.Errorf("nothing is mounted at %s: %w", target, errNotReplaceable)
+		return nil, nil, fmt.Errorf("nothing is mounted at %s: %w", target, errNotReplaceable)
 	}
 	volumeLock := m.volumeLocks.get(entry.volumeID)
 	volumeLock.Lock()
@@ -84,54 +172,38 @@ func (m *Manager) replace(target string) error {
 	defer targetLock.Unlock()
 
 	process := entry.process
-	if m.getMount(target) != entry {
-		return fmt.Errorf("the mount at %s changed: %w", target, errNotReplaceable)
+	if m.getMount(target) != entry || process != expected {
+		return nil, nil, fmt.Errorf("the mount at %s changed: %w", target, errNotReplaceable)
 	}
 	select {
 	case <-process.exited:
-		return fmt.Errorf("the weed mount at %s has exited: %w", target, errNotReplaceable)
+		return nil, nil, fmt.Errorf("the weed mount at %s has exited: %w", target, errNotReplaceable)
 	default:
 	}
 	if process.takingOver.Load() || liveSuccessor(entry) != nil {
-		return fmt.Errorf("the mount at %s is being taken over: %w", target, errNotReplaceable)
-	}
-	binary, info, err := resolveWeedBinary(m.weedBinary)
-	if err != nil {
-		return fmt.Errorf("resolving the weed binary: %w", err)
+		return nil, nil, fmt.Errorf("the mount at %s is being taken over: %w", target, errNotReplaceable)
 	}
 	if !process.outdated(binary, info) {
-		return fmt.Errorf("the weed mount at %s runs %s: %w", target, process.binary, errNotReplaceable)
+		return nil, nil, fmt.Errorf("the weed mount at %s runs %s: %w", target, process.binary, errNotReplaceable)
 	}
 	if !answersHandover(process.handoverSocket) {
-		return fmt.Errorf("volume %s at %s: %w", entry.volumeID, target, errNoHandover)
+		return nil, nil, fmt.Errorf("volume %s at %s: %w", entry.volumeID, target, errNoHandover)
 	}
 
-	successor, err := spawnWeedMount(m.weedBinary, entry.args, target, entry.volumeID, entry.localSocket, true)
+	// The file that was checked is the one that is started, even if the link
+	// has moved on since. If another file has taken its path, that one is
+	// checked on a later pass.
+	if now, err := os.Stat(binary); err != nil || !sameBinary(now, info) {
+		return nil, nil, fmt.Errorf("the weed binary %s changed since it was checked: %w", binary, errNotReplaceable)
+	}
+	successor, err := spawnWeedMount(m.weedBinary, binary, entry.args, target, entry.volumeID, entry.localSocket, true)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	m.mu.Lock()
 	entry.successor = successor
 	m.mu.Unlock()
-
-	handoverSocket := HandoverSocketPath(entry.localSocket)
-	if err := waitForTakeover(successor, handoverSocket); err != nil {
-		select {
-		case <-successor.exited:
-			<-successor.done
-			m.mu.Lock()
-			entry.successor = nil
-			m.mu.Unlock()
-		default:
-			// Timed out. The successor stays tracked: it may be past go.
-			go m.watchLateReplace(target, entry, successor, lateTakeoverPollInterval)
-		}
-		return fmt.Errorf("moving the mount of volume %s at %s to %s: %w", entry.volumeID, target, successor.binary, err)
-	}
-	m.mu.Lock()
-	m.promote(target, entry, successor)
-	m.mu.Unlock()
-	return nil
+	return entry, successor, nil
 }
 
 // promote makes the successor of entry its process, now that it serves the
@@ -146,6 +218,47 @@ func (m *Manager) promote(target string, entry *mountEntry, successor *weedMount
 		successor.cmd.Process.Pid, successor.binary, entry.volumeID, target, previous.cmd.Process.Pid, previous.binary)
 }
 
+// settleServing makes the successor the entry's process now that it serves the
+// mount, unless the exit of the old process has done that already, or the
+// mount has been unmounted meanwhile.
+func (m *Manager) settleServing(target string, entry *mountEntry, successor *weedMountProcess) {
+	volumeLock := m.volumeLocks.get(entry.volumeID)
+	volumeLock.Lock()
+	defer volumeLock.Unlock()
+	targetLock := m.targetLocks.get(target)
+	targetLock.Lock()
+	defer targetLock.Unlock()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.mounts[target] == entry && entry.successor == successor {
+		m.promote(target, entry, successor)
+	}
+}
+
+// dropSuccessor forgets a successor that exited before it took the mount
+// over. If the old process has exited too, nothing serves the mount, and the
+// exit handling of the old process left the entry to this.
+func (m *Manager) dropSuccessor(target string, entry *mountEntry, successor *weedMountProcess) {
+	volumeLock := m.volumeLocks.get(entry.volumeID)
+	volumeLock.Lock()
+	defer volumeLock.Unlock()
+	targetLock := m.targetLocks.get(target)
+	targetLock.Lock()
+	defer targetLock.Unlock()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.mounts[target] != entry || entry.successor != successor {
+		return
+	}
+	entry.successor = nil
+	glog.Warningf("weed mount process (pid: %d) exited before it took the mount at %s over", successor.cmd.Process.Pid, target)
+	select {
+	case <-entry.process.done:
+		delete(m.mounts, target)
+	default:
+	}
+}
+
 // watchLateReplace settles a successor whose takeover timed out: it becomes
 // the entry's process once it serves the handover socket, and it is dropped
 // once it has exited. It stops when the entry no longer has it as successor.
@@ -156,47 +269,23 @@ func (m *Manager) watchLateReplace(target string, entry *mountEntry, successor *
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
-		var exited bool
 		select {
 		case <-successor.exited:
-			exited = true
+			<-successor.done
+			m.dropSuccessor(target, entry, successor)
+			return
 		case <-ticker.C:
 		}
-		if !exited {
-			if listener, err := handoverListenerPid(successor.handoverSocket); err != nil || listener != pid {
-				m.mu.Lock()
-				wanted := m.mounts[target] == entry && entry.successor == successor
-				m.mu.Unlock()
-				if !wanted {
-					return
-				}
-				continue
-			}
+		if listener, err := handoverListenerPid(successor.handoverSocket); err == nil && listener == pid {
+			m.settleServing(target, entry, successor)
+			return
 		}
-		volumeLock := m.volumeLocks.get(entry.volumeID)
-		volumeLock.Lock()
-		targetLock := m.targetLocks.get(target)
-		targetLock.Lock()
 		m.mu.Lock()
-		if m.mounts[target] == entry && entry.successor == successor {
-			if exited {
-				entry.successor = nil
-				glog.Warningf("weed mount process (pid: %d) exited before it took the mount at %s over", pid, target)
-				// If the process has exited too, nothing serves the mount, and
-				// the exit handling of the process left the entry to this one.
-				select {
-				case <-entry.process.done:
-					delete(m.mounts, target)
-				default:
-				}
-			} else {
-				m.promote(target, entry, successor)
-			}
-		}
+		wanted := m.mounts[target] == entry && entry.successor == successor
 		m.mu.Unlock()
-		targetLock.Unlock()
-		volumeLock.Unlock()
-		return
+		if !wanted {
+			return
+		}
 	}
 }
 
@@ -222,10 +311,10 @@ func (m *Manager) RunWeedReplacement(ctx context.Context) {
 // replaceOne is one pass of RunWeedReplacement. It replaces at most one mount,
 // the first by target path that runs another file than the one the weed binary
 // resolves to now, is alive and not being taken over, and whose weed answers
-// on its handover socket. It returns the target it tried, and the error if
-// that failed; the target is then left alone for weedReplaceBackoff. An
-// unresolvable binary is logged once per message and gives an error without a
-// target.
+// on its handover socket, and only if the file the weed binary resolves to has
+// the handover. It returns the target it tried, and the error if that failed;
+// the target is then left alone for weedReplaceBackoff. An unresolvable binary
+// is logged once per message and gives an error without a target.
 func (m *Manager) replaceOne() (string, error) {
 	binary, info, err := resolveWeedBinary(m.weedBinary)
 	m.replaceMu.Lock()
@@ -274,16 +363,24 @@ func (m *Manager) replaceOne() (string, error) {
 		}
 	}
 
+	asked := false
 	for _, c := range candidates {
 		key := replaceKey{c.target, c.process}
 		if _, held := m.backoff[key]; held || !c.process.outdated(binary, info) {
 			continue
 		}
+		// The new weed is asked once a mount is to move to it.
+		if !asked {
+			asked = true
+			if !m.binaryHasHandover(binary, info) {
+				return "", nil
+			}
+		}
 		if !answersHandover(c.process.handoverSocket) {
 			m.logNoHandover(c.process)
 			continue
 		}
-		err := m.replace(c.target)
+		err := m.replace(c.target, c.process, binary, info)
 		switch {
 		case err == nil:
 			return c.target, nil
@@ -296,7 +393,8 @@ func (m *Manager) replaceOne() (string, error) {
 		if m.backoff == nil {
 			m.backoff = make(map[replaceKey]time.Time)
 		}
-		m.backoff[key] = now.Add(weedReplaceBackoff)
+		// From the failure on: a takeover can take minutes to fail.
+		m.backoff[key] = time.Now().Add(weedReplaceBackoff)
 		return c.target, err
 	}
 	return "", nil

@@ -49,9 +49,10 @@ type ListRequest struct{}
 type ListedMount struct {
 	VolumeID   string `json:"volumeId"`
 	TargetPath string `json:"targetPath"`
-	// WeedBinary is the file that the weed mount process serving the mount
-	// runs: the resolved path, after symlinks. It is the successor's while
-	// the process has exited and its successor serves the mount.
+	// WeedBinary is the file that the weed mount process of the mount runs:
+	// the resolved path, after symlinks. Once that process has exited, it is
+	// the file of its successor while the successor lives, whether or not the
+	// successor serves the mount yet.
 	WeedBinary string `json:"weedBinary,omitempty"`
 	// Replacing is set while a weed mount process of another binary is
 	// taking the mount over.

@@ -241,24 +241,32 @@ is not moved, and the old service has to stay until it ends.
 A mount service can also move the mounts it holds to another `weed` binary
 without a second service. It runs the file that `--weedBinary` names, with
 symlinks resolved, and looks at that file every 10 seconds. To change the
-weed, point a symlink at another complete weed (create the new link under a
-temporary name and rename it over the old one), or replace the file the same
-way. A mount whose weed runs another file than the current one is moved
+weed, put the new weed in a file of its own and point a symlink at it (create
+the new link under a temporary name and rename it over the old one). A mount whose weed runs another file than the current one is moved
 through the handover described above: the service starts the new weed with the
 mount's own arguments, the new weed takes the mount over, and the old weed
 exits. The pause is a few milliseconds, and open files, locks and working
 directories carry on.
 
-  - One mount is moved per 10 seconds, the first by target path.
+  - At most one mount is moved every 10 seconds, the first by target path; a
+    move that takes longer delays the next one.
   - If the running weed refuses, the new one exits and the old one keeps
     serving; that mount is tried again after 10 minutes.
   - A mount whose weed has no handover keeps its weed and is not asked; the
     service logs that once.
+  - Nothing is moved to a weed without the handover, which would mount the
+    target anew instead of taking it over. The service asks each new file once,
+    by `weed mount -h`, whose help names the handover socket in every weed that
+    has it; for a weed without it, running mounts keep their weed and new
+    mounts start the new one.
   - The cache of the new weed starts empty.
   - Both weeds run in the mount service pod for a moment, which counts against
     its memory limit.
-  - `/list` shows the binary that serves each mount, and the one a new mount
-    would run.
+  - Requests for the volume are answered while its mount moves: no lock is
+    held while the new weed takes the mount over.
+  - `/list` shows the binary of each mount's weed, and the one a new mount
+    would run. Once the old weed has exited, it shows the new weed's binary;
+    `replacing` stays set until the new weed is the mount's process.
 
 With the default `--weedBinary=weed`, a file that does not change, nothing is
 moved. A new build of the mount service itself still needs a second

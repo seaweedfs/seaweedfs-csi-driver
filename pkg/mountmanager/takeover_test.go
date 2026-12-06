@@ -28,7 +28,15 @@ import (
 //   - handover, handoverlate (after 2 s): take the handover socket over
 //     from whoever listens on it, as a weed mount that takes a mount over
 //     does, serve it, and exit with status 0 once another process has taken
-//     it over from them.
+//     it over from them;
+//   - nohandover: a weed without the handover; it exits with status 0;
+//   - slowhelp: a weed whose help takes 2 s; it exits with status 0;
+//   - hanghelp: a weed whose help hangs for 2 s after it named the handover
+//     socket; it exits with status 0;
+//   - killhelp: a weed whose help is killed by SIGKILL before it prints.
+//
+// Run as `mount -h`, it prints the help of weed mount, which names the
+// handover socket in every mode but nohandover.
 const fakeWeedModeEnv = "FAKE_WEED_MODE"
 
 func TestMain(m *testing.M) {
@@ -42,6 +50,22 @@ func TestMain(m *testing.M) {
 }
 
 func runFakeWeed(mode string) {
+	if len(os.Args) == 3 && os.Args[1] == "mount" && os.Args[2] == "-h" {
+		if mode == "killhelp" {
+			syscall.Kill(os.Getpid(), syscall.SIGKILL)
+		}
+		if mode == "slowhelp" {
+			time.Sleep(2 * time.Second)
+		}
+		fmt.Fprintln(os.Stderr, "Usage of mount:")
+		if mode != "nohandover" {
+			fmt.Fprintln(os.Stderr, "  -localSocket string\n    \tOn Linux the mount also listens next to it, on <localSocket without .sock>.handover.sock")
+		}
+		if mode == "hanghelp" {
+			time.Sleep(2 * time.Second)
+		}
+		os.Exit(2)
+	}
 	var localSocket string
 	for _, arg := range os.Args[1:] {
 		if v, ok := strings.CutPrefix(arg, "-localSocket="); ok {
