@@ -287,18 +287,12 @@ func (m *Manager) Unmount(req *UnmountRequest) (*UnmountResponse, error) {
 		return nil, fmt.Errorf("target %s is mounted by volume %s, not %s", target, entry.volumeID, req.VolumeID)
 	}
 
-	// A successor that is still taking the mount over goes first. If the
-	// process has handed the mount over, the successor serves it and stops
-	// like any process that serves a mount.
-	if s := liveSuccessor(entry); s != nil {
-		select {
-		case <-entry.process.done:
-			if entry.process.handedOver {
-				s.takingOver.Store(false)
-			}
-		default:
-		}
-		if err := s.stop(); err != nil {
+	// A successor goes first. It is marked as taking the mount over, so it
+	// stops without unmounting, even if the process has handed the mount over
+	// to it by now.
+	successor := entry.successor
+	if successor != nil {
+		if err := successor.stop(); err != nil {
 			return nil, err
 		}
 	}
@@ -308,6 +302,12 @@ func (m *Manager) Unmount(req *UnmountRequest) (*UnmountResponse, error) {
 	// This centralizes unmount logic and avoids potential race conditions.
 	if err := entry.process.stop(); err != nil {
 		return nil, err
+	}
+	// A process that handed the mount over to its successor left the target
+	// to it, and the successor left it alone. Unless a weed of another service
+	// took the mount over and answers for it, nobody serves it now.
+	if successor != nil && entry.process.handedOver && !answersHandover(entry.process.handoverSocket) {
+		unmountAfterExit(target)
 	}
 
 	// Remove cache dir only after process has been successfully stopped
@@ -347,9 +347,10 @@ func (m *Manager) Mounted(req *MountedRequest) (*MountedResponse, error) {
 	}
 	select {
 	case <-entry.process.exited:
-		// Its successor serves the mount, or is taking it over.
-		if s := liveSuccessor(entry); s != nil {
-			return &MountedResponse{Mounted: !s.takingOver.Load(), TakingOver: s.takingOver.Load()}, nil
+		// A live successor is taking the mount over: once it serves the
+		// mount, it becomes the entry's process.
+		if liveSuccessor(entry) != nil {
+			return &MountedResponse{TakingOver: true}, nil
 		}
 		return &MountedResponse{}, nil
 	default:
@@ -368,29 +369,29 @@ func (m *Manager) Mounted(req *MountedRequest) (*MountedResponse, error) {
 // exited but whose successor is alive. It also names the weed binary
 // each of them runs and the one a new mount would run.
 func (m *Manager) List(*ListRequest) (*ListResponse, error) {
+	resp := &ListResponse{Mounts: []ListedMount{}}
+	if binary, _, err := resolveWeedBinary(m.weedBinary); err == nil {
+		resp.WeedBinary = binary
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	resp := &ListResponse{Mounts: []ListedMount{}}
 	for target, entry := range m.mounts {
 		listed := ListedMount{VolumeID: entry.volumeID, TargetPath: target, WeedBinary: entry.process.binary}
-		successor := liveSuccessor(entry)
-		if successor != nil {
-			listed.Replacing = true
-		}
+		// The successor is looked at after the process: one that exited
+		// before the process did is not reported.
 		select {
 		case <-entry.process.exited:
+			successor := liveSuccessor(entry)
 			if successor == nil {
 				continue
 			}
-			listed.WeedBinary = successor.binary
+			listed.WeedBinary, listed.Replacing = successor.binary, true
 		default:
+			listed.Replacing = liveSuccessor(entry) != nil
 		}
 		resp.Mounts = append(resp.Mounts, listed)
 	}
 	slices.SortFunc(resp.Mounts, func(a, b ListedMount) int { return strings.Compare(a.TargetPath, b.TargetPath) })
-	if binary, _, err := resolveWeedBinary(m.weedBinary); err == nil {
-		resp.WeedBinary = binary
-	}
 	return resp, nil
 }
 
@@ -401,7 +402,8 @@ func errTakeoverInProgress(target string, process *weedMountProcess) error {
 }
 
 // liveSuccessor returns the successor of the entry if its process is alive.
-// The caller holds the volume lock and the target lock of the entry, or mu.
+// The caller holds the volume lock of the entry or mu: the successor changes
+// only with both held.
 func liveSuccessor(entry *mountEntry) *weedMountProcess {
 	s := entry.successor
 	if s == nil {
@@ -617,7 +619,7 @@ func newWeedCommand(command string, args []string, volumeID string) (*exec.Cmd, 
 }
 
 func startWeedMountProcess(command string, args []string, target string, volumeID string, localSocket string) (*weedMountProcess, error) {
-	process, err := spawnWeedMount(command, args, target, volumeID, localSocket, false)
+	process, err := spawnWeedMount(command, "", args, target, volumeID, localSocket, false)
 	if err != nil {
 		return nil, err
 	}
@@ -632,14 +634,18 @@ func startWeedMountProcess(command string, args []string, target string, volumeI
 	return process, nil
 }
 
-// resolveWeedBinary returns the file that command names: a name without a
-// slash is looked up in PATH, and symlinks are resolved.
+// resolveWeedBinary returns the file that command names, as an absolute path:
+// a name without a slash is looked up in PATH, and symlinks are resolved.
 func resolveWeedBinary(command string) (string, os.FileInfo, error) {
 	path, err := exec.LookPath(command)
 	if err != nil {
 		return "", nil, err
 	}
 	if path, err = filepath.EvalSymlinks(path); err != nil {
+		return "", nil, err
+	}
+	// EvalSymlinks turns ./weed into weed, which exec would look up in PATH.
+	if path, err = filepath.Abs(path); err != nil {
 		return "", nil, err
 	}
 	info, err := os.Stat(path)
@@ -650,16 +656,25 @@ func resolveWeedBinary(command string) (string, os.FileInfo, error) {
 }
 
 // spawnWeedMount starts a weed mount process and the goroutine that waits for
-// it. The process runs the file that command resolves to, and keeps command as
-// its name. takingOver is set before the process runs, so that no exit of it
-// can be taken for the exit of the process that serves the mount.
-func spawnWeedMount(command string, args []string, target string, volumeID string, localSocket string, takingOver bool) (*weedMountProcess, error) {
-	binary, info, err := resolveWeedBinary(command)
+// it. The process runs binary, the file that command resolves to, which is
+// resolved now if binary is empty, and keeps command as its name. takingOver
+// is set before the process runs, so that no exit of it can be taken for the
+// exit of the process that serves the mount.
+func spawnWeedMount(command, binary string, args []string, target string, volumeID string, localSocket string, takingOver bool) (*weedMountProcess, error) {
+	var info os.FileInfo
+	var err error
+	if binary == "" {
+		binary, info, err = resolveWeedBinary(command)
+	} else {
+		info, err = os.Stat(binary)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("starting weed mount: %w", err)
 	}
-	cmd, output := newWeedCommand(command, args, volumeID)
-	cmd.Path = binary
+	// The file is executed by its path: another PATH lookup of command could
+	// find another file, or none.
+	cmd, output := newWeedCommand(binary, args, volumeID)
+	cmd.Args[0] = command
 
 	glog.V(0).Infof("[%s] Starting weed mount: %s (%s) %s", volumeID, command, binary, strings.Join(args, " "))
 

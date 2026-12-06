@@ -86,7 +86,7 @@ func (m *Manager) Takeover(req *MountRequest) (*MountResponse, error) {
 		return nil, fmt.Errorf("creating cache dir: %w", err)
 	}
 
-	process, err := spawnWeedMount(m.weedBinary, req.MountArgs, target, req.VolumeID, req.LocalSocket, true)
+	process, err := spawnWeedMount(m.weedBinary, "", req.MountArgs, target, req.VolumeID, req.LocalSocket, true)
 	if err != nil {
 		return nil, err
 	}

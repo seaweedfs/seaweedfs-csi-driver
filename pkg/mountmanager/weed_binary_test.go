@@ -28,7 +28,10 @@ func weedCopy(t *testing.T, n string) string {
 		t.Fatal(err)
 	}
 	weedCopiesOnce.Do(func() {
-		weedCopiesDir, err = os.MkdirTemp("", "wc")
+		// Resolved, as the code under test resolves the paths it records.
+		if weedCopiesDir, err = os.MkdirTemp("", "wc"); err == nil {
+			weedCopiesDir, err = filepath.EvalSymlinks(weedCopiesDir)
+		}
 	})
 	if err != nil || weedCopiesDir == "" {
 		t.Fatalf("creating the directory for the weed copies: %v", err)
@@ -42,14 +45,24 @@ func weedCopy(t *testing.T, n string) string {
 		t.Fatal(err)
 	}
 	defer in.Close()
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o755)
+	// Written under another name and renamed, so that a copy that failed
+	// half way is never taken for a complete one.
+	out, err := os.CreateTemp(weedCopiesDir, n+".tmp")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := io.Copy(out, in); err != nil {
-		t.Fatal(err)
+	defer os.Remove(out.Name())
+	_, err = io.Copy(out, in)
+	if closeErr := out.Close(); err == nil {
+		err = closeErr
 	}
-	if err := out.Close(); err != nil {
+	if err == nil {
+		err = os.Chmod(out.Name(), 0o755)
+	}
+	if err == nil {
+		err = os.Rename(out.Name(), dst)
+	}
+	if err != nil {
 		t.Fatal(err)
 	}
 	return dst
@@ -83,7 +96,7 @@ func TestSpawnRunsTheResolvedFileUnderTheConfiguredName(t *testing.T) {
 	link := filepath.Join(t.TempDir(), "weed")
 	pointLink(t, link, copyA)
 
-	p, err := spawnWeedMount(link, []string{"mount"}, t.TempDir(), "vol", "", false)
+	p, err := spawnWeedMount(link, "", []string{"mount"}, t.TempDir(), "vol", "", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -121,7 +134,7 @@ func TestSpawnResolvesABareNameThroughPath(t *testing.T) {
 	pointLink(t, filepath.Join(dir, "weedx"), copyA)
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	p, err := spawnWeedMount("weedx", []string{"mount"}, t.TempDir(), "vol", "", false)
+	p, err := spawnWeedMount("weedx", "", []string{"mount"}, t.TempDir(), "vol", "", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -134,6 +147,34 @@ func TestSpawnResolvesABareNameThroughPath(t *testing.T) {
 	}
 }
 
+// A relative path runs the file it names from the working directory, not a
+// file of the same name that PATH finds.
+func TestSpawnRunsARelativePathFromTheWorkingDirectory(t *testing.T) {
+	t.Setenv(fakeWeedModeEnv, "hang")
+	copyA := weedCopy(t, "a")
+	dir := t.TempDir()
+	// A file, not a link: a link to an absolute path resolves to that path.
+	if err := os.Link(copyA, filepath.Join(dir, "weed")); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(dir)
+	t.Setenv("PATH", t.TempDir())
+
+	p, err := spawnWeedMount("./weed", "", []string{"mount"}, t.TempDir(), "vol", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		p.takingOver.Store(true)
+		p.stop()
+	}()
+	ran, errRan := os.Stat(p.binary)
+	want, errWant := os.Stat(copyA)
+	if !filepath.IsAbs(p.binary) || errRan != nil || errWant != nil || !os.SameFile(ran, want) || p.cmd.Args[0] != "./weed" {
+		t.Errorf("binary %q, Args[0] %q; want an absolute path of %s and ./weed", p.binary, p.cmd.Args[0], copyA)
+	}
+}
+
 // A binary that cannot be resolved fails the start.
 func TestSpawnFailsWhenTheBinaryCannotBeResolved(t *testing.T) {
 	dir := t.TempDir()
@@ -142,7 +183,7 @@ func TestSpawnFailsWhenTheBinaryCannotBeResolved(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, command := range []string{dangling, "weed-that-does-not-exist"} {
-		p, err := spawnWeedMount(command, []string{"mount"}, t.TempDir(), "vol", "", false)
+		p, err := spawnWeedMount(command, "", []string{"mount"}, t.TempDir(), "vol", "", false)
 		if err == nil || !strings.Contains(err.Error(), "starting weed mount") {
 			t.Errorf("spawn of %q = %v, %v; want a start error", command, p, err)
 		}
@@ -156,7 +197,7 @@ func TestListNamesTheWeedBinaries(t *testing.T) {
 	copyA := weedCopy(t, "a")
 	link := filepath.Join(t.TempDir(), "weed")
 	pointLink(t, link, copyA)
-	p, err := spawnWeedMount(link, []string{"mount"}, t.TempDir(), "vol", "", false)
+	p, err := spawnWeedMount(link, "", []string{"mount"}, t.TempDir(), "vol", "", false)
 	if err != nil {
 		t.Fatal(err)
 	}

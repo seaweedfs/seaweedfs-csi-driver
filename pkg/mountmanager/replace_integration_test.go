@@ -3,6 +3,7 @@
 package mountmanager
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -37,7 +39,11 @@ func TestIntegrationReplaceMovesALiveMountToAnotherWeed(t *testing.T) {
 		t.Skip("no /dev/fuse")
 	}
 
-	base := t.TempDir()
+	// The paths below are compared with resolved ones (/proc/<pid>/exe, /list).
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	sockDir, err := os.MkdirTemp("", "ho")
 	if err != nil {
 		t.Fatal(err)
@@ -150,22 +156,61 @@ func TestIntegrationReplaceMovesALiveMountToAnotherWeed(t *testing.T) {
 				return
 			default:
 			}
+			// Every line whose append had returned must be read back, in order.
+			want := lines.Load()
 			data, err := os.ReadFile(filepath.Join(target, "log.txt"))
 			reads.Add(1)
-			if err != nil {
-				readErrors.Add(1)
-			} else if len(data) > 0 && !strings.HasPrefix(string(data), "line 0\n") {
+			if err != nil || !hasLines(string(data), want) {
 				readErrors.Add(1)
 			}
 			time.Sleep(20 * time.Millisecond)
 		}
 	}()
+	// The workers stop, and the file is closed, before the mount is cleaned
+	// up, whether the test fails or not.
+	var workersOnce sync.Once
+	var appendResult, closeResult error
+	stopWorkers := func() {
+		workersOnce.Do(func() {
+			close(stop)
+			close(readStop)
+			// Closing a file on a FUSE mount flushes it, which hangs as well
+			// if the weed does not answer.
+			joined := make(chan [2]error, 1)
+			go func() {
+				<-readDone
+				appendErr := <-appendErr
+				joined <- [2]error{appendErr, f.Close()}
+			}()
+			select {
+			case r := <-joined:
+				appendResult, closeResult = r[0], r[1]
+			case <-time.After(30 * time.Second):
+				// I/O hangs on the mount. Killing its weeds aborts the FUSE
+				// connection, which ends the requests.
+				m.mu.Lock()
+				for _, e := range m.mounts {
+					for _, p := range []*weedMountProcess{e.process, e.successor} {
+						if p != nil {
+							p.cmd.Process.Kill()
+						}
+					}
+				}
+				m.mu.Unlock()
+				select {
+				case r := <-joined:
+					closeResult = r[1]
+				case <-time.After(10 * time.Second):
+				}
+				appendResult = errors.New("the workers did not stop within 30 s: I/O on the mount hung")
+			}
+		})
+	}
+	t.Cleanup(stopWorkers)
 	time.Sleep(500 * time.Millisecond)
 
 	// Nothing moves while the link names the running file.
 	if target, err := m.replaceOne(); target != "" || err != nil {
-		close(stop)
-		close(readStop)
 		t.Fatalf("a pass with an unchanged binary: %q, %v", target, err)
 	}
 	flip(weedB)
@@ -177,13 +222,9 @@ func TestIntegrationReplaceMovesALiveMountToAnotherWeed(t *testing.T) {
 			break
 		}
 		if time.Now().After(deadline) {
-			close(stop)
-			close(readStop)
 			t.Fatalf("the mount is not served by %s after 30 s: %+v", weedB, list)
 		}
 		if moved, err := m.replaceOne(); err != nil {
-			close(stop)
-			close(readStop)
 			t.Fatalf("pass moved %q: %v", moved, err)
 		}
 		time.Sleep(100 * time.Millisecond)
@@ -208,14 +249,12 @@ func TestIntegrationReplaceMovesALiveMountToAnotherWeed(t *testing.T) {
 	}
 	time.Sleep(500 * time.Millisecond)
 
-	close(stop)
-	close(readStop)
-	<-readDone
-	if err := <-appendErr; err != nil {
-		t.Fatalf("append through the replacement: %v", err)
+	stopWorkers()
+	if appendResult != nil {
+		t.Fatalf("append through the replacement: %v", appendResult)
 	}
-	if err := f.Close(); err != nil {
-		t.Fatalf("close after the replacement: %v", err)
+	if closeResult != nil {
+		t.Fatalf("close after the replacement: %v", closeResult)
 	}
 	if after := mountID(t, target); after != before {
 		t.Fatalf("mount id %d after the replacement, %d before: the mount was replaced", after, before)
@@ -237,7 +276,7 @@ func TestIntegrationReplaceMovesALiveMountToAnotherWeed(t *testing.T) {
 		}
 	}
 	if n := readErrors.Load(); n != 0 {
-		t.Errorf("%d of %d reads failed or saw a file that does not start at line 0", n, reads.Load())
+		t.Errorf("%d of %d reads failed or missed lines whose append had returned", n, reads.Load())
 	}
 	entries, err := os.ReadDir(cache)
 	if err != nil {
@@ -270,6 +309,18 @@ func TestIntegrationReplaceMovesALiveMountToAnotherWeed(t *testing.T) {
 	if _, err := os.Stat("/proc/" + strconv.Itoa(newPid)); err == nil {
 		t.Errorf("weed pid %d is still there after the unmount", newPid)
 	}
+}
+
+// hasLines reports whether data starts with the lines "line 0" to "line n-1".
+func hasLines(data string, n int64) bool {
+	for i := int64(0); i < n; i++ {
+		line := fmt.Sprintf("line %d\n", i)
+		if !strings.HasPrefix(data, line) {
+			return false
+		}
+		data = data[len(line):]
+	}
+	return true
 }
 
 // listDir returns the names in dir, space separated.

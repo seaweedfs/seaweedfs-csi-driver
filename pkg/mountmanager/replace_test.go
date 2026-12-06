@@ -3,6 +3,7 @@
 package mountmanager
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -48,7 +49,7 @@ func newReplaceFixtureWithStatfs(t *testing.T, mode string, statfs error) *repla
 func (f *replaceFixture) adopt(t *testing.T, req *MountRequest) *mountEntry {
 	t.Helper()
 	target := filepath.Clean(req.TargetPath)
-	p, err := spawnWeedMount(f.m.weedBinary, req.MountArgs, target, req.VolumeID, req.LocalSocket, false)
+	p, err := spawnWeedMount(f.m.weedBinary, "", req.MountArgs, target, req.VolumeID, req.LocalSocket, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,26 +58,25 @@ func (f *replaceFixture) adopt(t *testing.T, req *MountRequest) *mountEntry {
 	f.m.mounts[target] = entry
 	f.m.mu.Unlock()
 	go f.m.watchProcessExit(target, entry, p)
-	if strings.HasPrefix(os.Getenv(fakeWeedModeEnv), "handover") {
-		eventually(t, "the fake weed answers on its handover socket", func() bool { return answersHandover(p.handoverSocket) })
-	}
 	t.Cleanup(func() {
 		f.m.mu.Lock()
 		e := f.m.mounts[target]
-		f.m.mu.Unlock()
 		if e == nil {
 			e = entry
 		}
-		for _, q := range []*weedMountProcess{liveOrNil(e.successor), e.process, p} {
+		processes := []*weedMountProcess{e.successor, e.process, p}
+		f.m.mu.Unlock()
+		for _, q := range processes {
 			if q != nil {
 				q.stop()
 			}
 		}
 	})
+	if strings.HasPrefix(os.Getenv(fakeWeedModeEnv), "handover") {
+		eventually(t, "the fake weed answers on its handover socket", func() bool { return answersHandover(p.handoverSocket) })
+	}
 	return entry
 }
-
-func liveOrNil(p *weedMountProcess) *weedMountProcess { return p }
 
 // state returns the process and successor of the entry at target.
 func (f *replaceFixture) state(target string) (process, successor *weedMountProcess) {
@@ -197,13 +197,16 @@ func TestOutdatedComparesPathIdentitySizeAndModTime(t *testing.T) {
 	if !outdated(p, path) {
 		t.Error("a file of another size is not outdated")
 	}
-	// A new file under the same path, as a rename gives it.
+	// A new file under the same path, as a rename gives it, of the same size
+	// and modification time: only the file identity tells it apart.
 	p = recorded()
 	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, []byte("three"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	os.Chtimes(tmp, t0.Add(2*time.Hour), t0.Add(2*time.Hour))
+	if err := os.Chtimes(tmp, t0, t0); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Rename(tmp, path); err != nil {
 		t.Fatal(err)
 	}
@@ -354,6 +357,8 @@ func TestReplaceOneSuccess(t *testing.T) {
 // (f) A predecessor that exits having handed the mount over before replace
 // notices the success: the successor is promoted once, with one watcher.
 func TestReplacePredecessorExitsBeforeSuccessIsNoticed(t *testing.T) {
+	// The watchers are counted across the test binary.
+	eventually(t, "the exit watchers of earlier tests have ended", func() bool { return watchers() == 0 })
 	f := newReplaceFixture(t, "handover")
 	old, _ := f.state(f.target)
 	pointLink(t, f.link, weedCopy(t, "b"))
@@ -394,9 +399,14 @@ func TestReplaceTimeoutKeepsSuccessorAndPromotesLate(t *testing.T) {
 	pointLink(t, f.link, copyB)
 	t.Setenv(fakeWeedModeEnv, "handoverlate")
 
+	start := time.Now()
 	target, err := f.m.replaceOne()
 	if target != f.target || err == nil || !strings.Contains(err.Error(), "keeps running") {
 		t.Fatalf("pass = %q, %v; want a timeout", target, err)
+	}
+	// The backoff counts from the failure, not from the start of the pass.
+	if until := f.m.backoff[replaceKey{f.target, old}]; until.Before(start.Add(takeoverTimeout + weedReplaceBackoff)) {
+		t.Errorf("backoff until %v, want at least %v after the pass began", until.Sub(start), takeoverTimeout+weedReplaceBackoff)
 	}
 	if _, succ := f.state(f.target); succ == nil {
 		t.Fatal("the successor is not tracked after the timeout")
@@ -532,7 +542,11 @@ func TestReplaceOneSkipsAMountThatIsTakingOver(t *testing.T) {
 	if target, err := f.m.replaceOne(); target != "" || err != nil {
 		t.Fatalf("pass = %q, %v; want nothing", target, err)
 	}
-	if err := f.m.replace(f.target); err == nil {
+	binary, info, err := resolveWeedBinary(f.link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.m.replace(f.target, old, binary, info); err == nil {
 		t.Error("replace of a mount that is taking over succeeded")
 	}
 	if p, s := f.state(f.target); p != old || s != nil {
@@ -565,5 +579,188 @@ func TestReplaceOneReplacesOneMountPerPass(t *testing.T) {
 	}
 	if target, err := f.m.replaceOne(); target != "" || err != nil {
 		t.Fatalf("third pass = %q, %v; want nothing", target, err)
+	}
+}
+
+// (k) A weed binary without the handover is never started on a live mount: it
+// would mount the target anew, unmounting the live mount and taking the local
+// socket of the weed that serves it. The answer belongs to the file, so the
+// next file is asked again.
+func TestReplaceOneLeavesMountsAloneForABinaryWithoutHandover(t *testing.T) {
+	f := newReplaceFixture(t, "handover")
+	old, _ := f.state(f.target)
+	pointLink(t, f.link, weedCopy(t, "b"))
+	t.Setenv(fakeWeedModeEnv, "nohandover")
+
+	for i := 0; i < 2; i++ {
+		if target, err := f.m.replaceOne(); target != "" || err != nil {
+			t.Fatalf("pass %d = %q, %v; want nothing", i, target, err)
+		}
+	}
+	if p, s := f.state(f.target); p != old || s != nil {
+		t.Fatal("the entry changed")
+	}
+	if !answersHandover(old.handoverSocket) {
+		t.Error("the running weed does not serve")
+	}
+	if n := f.unmounts(); n != 0 {
+		t.Errorf("unmounted %d times", n)
+	}
+
+	t.Setenv(fakeWeedModeEnv, "handover")
+	copyC := weedCopy(t, "c")
+	pointLink(t, f.link, copyC)
+	if target, err := f.m.replaceOne(); target != f.target || err != nil {
+		t.Fatalf("pass to a weed with the handover = %q, %v", target, err)
+	}
+	if p, _ := f.state(f.target); p == old || p.binary != copyC {
+		t.Errorf("the mount runs %s, want %s", p.binary, copyC)
+	}
+}
+
+// (l) A pass moves only the process it chose: another process that has taken
+// its place at the target meanwhile is left alone.
+func TestReplaceLeavesAProcessOtherThanTheChosenOne(t *testing.T) {
+	f := newReplaceFixture(t, "handover")
+	old, _ := f.state(f.target)
+	pointLink(t, f.link, weedCopy(t, "b"))
+	binary, info, err := resolveWeedBinary(f.link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.m.replace(f.target, &weedMountProcess{}, binary, info); !errors.Is(err, errNotReplaceable) {
+		t.Fatalf("replace = %v, want %v", err, errNotReplaceable)
+	}
+	if p, s := f.state(f.target); p != old || s != nil {
+		t.Error("the entry changed")
+	}
+}
+
+// (m) An Unmount that finds the mount handed over to a successor that is not
+// the entry's process yet stops both and unmounts the target, which neither of
+// them unmounts: the successor stops as one that is taking the mount over.
+func TestUnmountUnmountsAMountHandedOverToAPendingSuccessor(t *testing.T) {
+	f := newTakeoverFixture(t, "handover", true, nil)
+	req := f.req
+	old, err := spawnWeedMount(f.m.weedBinary, "", req.MountArgs, f.target, req.VolumeID, req.LocalSocket, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { old.stop() })
+	eventually(t, "the old weed answers on its handover socket", func() bool { return answersHandover(old.handoverSocket) })
+	successor, err := spawnWeedMount(f.m.weedBinary, "", req.MountArgs, f.target, req.VolumeID, req.LocalSocket, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { successor.stop() })
+	eventually(t, "the old weed has handed the mount over", func() bool { return isDone(old) })
+	if !old.handedOver {
+		t.Fatal("the old weed exited without handing the mount over")
+	}
+	// No watcher runs: the entry stays as a takeover that timed out left it.
+	f.m.mounts[f.target] = &mountEntry{volumeID: req.VolumeID, targetPath: f.target, cacheDir: req.CacheDir,
+		localSocket: req.LocalSocket, args: req.MountArgs, process: old, successor: successor}
+
+	if _, err := f.m.Unmount(&UnmountRequest{VolumeID: req.VolumeID, TargetPath: f.target}); err != nil {
+		t.Fatal(err)
+	}
+	if !isDone(successor) {
+		t.Error("the successor still runs")
+	}
+	if n := f.unmounts(); n != 1 {
+		t.Errorf("unmounted %d times, want 1", n)
+	}
+	if f.m.getMount(f.target) != nil {
+		t.Error("the entry is still there")
+	}
+}
+
+// (n) A help that did not run to its end says nothing about the handover: the
+// file is asked again on the next pass.
+func TestReplaceOneAsksAgainAfterAHelpThatTimedOut(t *testing.T) {
+	f := newReplaceFixture(t, "handover")
+	old, _ := f.state(f.target)
+	pointLink(t, f.link, weedCopy(t, "b"))
+	orig := handoverHelpTimeout
+	handoverHelpTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { handoverHelpTimeout = orig })
+
+	for _, mode := range []string{"slowhelp", "hanghelp", "killhelp"} {
+		t.Setenv(fakeWeedModeEnv, mode)
+		if target, err := f.m.replaceOne(); target != "" || err != nil {
+			t.Fatalf("pass with a help that times out (%s) = %q, %v; want nothing", mode, target, err)
+		}
+		if p, s := f.state(f.target); p != old || s != nil {
+			t.Fatalf("the entry changed (%s)", mode)
+		}
+	}
+	t.Setenv(fakeWeedModeEnv, "handover")
+	if target, err := f.m.replaceOne(); target != f.target || err != nil {
+		t.Fatalf("next pass = %q, %v; want the move", target, err)
+	}
+}
+
+// (o) A file that changed after it was checked is not started: another file
+// may have taken its path. A later pass checks that one.
+func TestReplaceLeavesAMountAloneWhenTheCheckedFileChanged(t *testing.T) {
+	f := newReplaceFixture(t, "handover")
+	old, _ := f.state(f.target)
+	pointLink(t, f.link, weedCopy(t, "touched"))
+	binary, info, err := resolveWeedBinary(f.link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	later := info.ModTime().Add(time.Second)
+	if err := os.Chtimes(binary, later, later); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.m.replace(f.target, old, binary, info); !errors.Is(err, errNotReplaceable) {
+		t.Fatalf("replace = %v, want %v", err, errNotReplaceable)
+	}
+	if p, s := f.state(f.target); p != old || s != nil {
+		t.Error("the entry changed")
+	}
+}
+
+// (p) A move holds no lock of the mount while the new weed takes it over:
+// requests for the volume are answered meanwhile, and an Unmount ends the move.
+func TestRequestsDoNotWaitForAMove(t *testing.T) {
+	withTakeoverTimeout(t, 30*time.Second)
+	f := newReplaceFixture(t, "handover")
+	old, _ := f.state(f.target)
+	pointLink(t, f.link, weedCopy(t, "b"))
+	t.Setenv(fakeWeedModeEnv, "hang") // the new weed never takes the mount over
+
+	result := make(chan error, 1)
+	go func() {
+		_, err := f.m.replaceOne()
+		result <- err
+	}()
+	eventually(t, "the successor is tracked", func() bool { _, s := f.state(f.target); return s != nil })
+
+	start := time.Now()
+	resp, err := f.m.Mounted(&MountedRequest{VolumeID: "vol", TargetPath: f.target})
+	if err != nil || !resp.Mounted {
+		t.Errorf("mounted = %+v, %v; want the old weed's mount", resp, err)
+	}
+	if d := time.Since(start); d > time.Second {
+		t.Errorf("Mounted waited %v for the move", d)
+	}
+	if _, err := f.m.Unmount(&UnmountRequest{VolumeID: "vol", TargetPath: f.target}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-result:
+		if err == nil {
+			t.Error("the move succeeded after the unmount")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the move did not end after the unmount")
+	}
+	if p, _ := f.state(f.target); p != nil {
+		t.Error("the entry is still there")
+	}
+	if !isDone(old) {
+		t.Error("the old weed still runs")
 	}
 }
