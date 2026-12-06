@@ -43,6 +43,13 @@ spec:
       {{- with .Values.node.tolerations }}
       tolerations: {{ toYaml . | nindent 8 }}
       {{- end }}
+      {{- if and $mountEndpoint $mountSocketDir $mountHostPath }}
+      # A new mountService image reaches the running mounts of a node when
+      # this pod is replaced: the mount service moves them to the weed staged
+      # here, while its own pod keeps running.
+      initContainers:
+        {{- include "seaweedfs-csi-driver.stage-weed-init-container" (dict "root" . "socketDir" $mountSocketDir "publish" true) | nindent 8 }}
+      {{- end }}
       containers:
         # SeaweedFs Plugin (node)
         - name: csi-seaweedfs-plugin

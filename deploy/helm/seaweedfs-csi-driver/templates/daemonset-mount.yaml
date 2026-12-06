@@ -33,6 +33,13 @@ spec:
       {{- with .Values.mountService.tolerations }}
       tolerations: {{ toYaml . | nindent 8 }}
       {{- end }}
+      {{- if and $mountEndpoint $mountSocketDir $mountHostPath }}
+      # The node plugin pods publish the weed of their image, so a running
+      # mount service gets the weed of a new image from them. This pod stages
+      # the weed of its own image only when none is staged.
+      initContainers:
+        {{- include "seaweedfs-csi-driver.stage-weed-init-container" (dict "root" . "socketDir" $mountSocketDir "publish" false) | nindent 8 }}
+      {{- end }}
       containers:
         - name: seaweedfs-mount
           securityContext: {{ toYaml .Values.mountService.securityContext | nindent 12 }}
@@ -40,6 +47,9 @@ spec:
           imagePullPolicy: {{ .Values.imagePullPolicy }}
           args:
             - --endpoint=$(MOUNT_ENDPOINT)
+            {{- if and $mountEndpoint $mountSocketDir $mountHostPath }}
+            - --weedBinary={{ $mountSocketDir }}/bin/weed
+            {{- end }}
           env:
             - name: MOUNT_ENDPOINT
               value: {{ $mountEndpoint | quote }}
