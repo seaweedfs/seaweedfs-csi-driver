@@ -23,7 +23,12 @@ import (
 //   - bindlate: the same after 700 ms;
 //   - hang: does nothing until it is told to stop;
 //   - refuse: logs a reason and exits with status 1;
-//   - exit0: exits with status 0.
+//   - exit0: exits with status 0;
+//   - exitlate: exits with status 1 after 500 ms;
+//   - handover, handoverlate (after 2 s): take the handover socket over
+//     from whoever listens on it, as a weed mount that takes a mount over
+//     does, serve it, and exit with status 0 once another process has taken
+//     it over from them.
 const fakeWeedModeEnv = "FAKE_WEED_MODE"
 
 func TestMain(m *testing.M) {
@@ -63,6 +68,39 @@ func runFakeWeed(mode string) {
 			}
 		}()
 		waitForSignal()
+	case "handover", "handoverlate":
+		if mode == "handoverlate" {
+			time.Sleep(2 * time.Second)
+		}
+		path := HandoverSocketPath(localSocket)
+		os.Remove(path)
+		l, err := net.Listen("unix", path)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "listen:", err)
+			os.Exit(2)
+		}
+		go func() {
+			for {
+				c, err := l.Accept()
+				if err != nil {
+					return
+				}
+				c.Close()
+			}
+		}()
+		own, _ := os.Stat(path)
+		go func() {
+			for {
+				time.Sleep(20 * time.Millisecond)
+				if cur, err := os.Stat(path); err != nil || !os.SameFile(own, cur) {
+					os.Exit(0)
+				}
+			}
+		}()
+		waitForSignal()
+	case "exitlate":
+		time.Sleep(500 * time.Millisecond)
+		os.Exit(1)
 	case "hang":
 		waitForSignal()
 	case "refuse":

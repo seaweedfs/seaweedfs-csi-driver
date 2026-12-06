@@ -40,14 +40,20 @@ var statfsTimeout = 2 * time.Second
 // Mounts are keyed by target path, so a volume can be mounted at several
 // targets at once, each by its own weed mount process. Operations on one
 // volume are serialized, and so are operations on one target; the volume
-// lock is always taken before the target lock.
+// lock is always taken before the target lock. A mount can move to another
+// weed binary in place; see replace.
 type Manager struct {
 	weedBinary string
 
+	// mu guards mounts and the process and successor of every entry. Those
+	// two change only while the volume lock and the target lock of the entry
+	// are held as well, and mu is always taken after them.
 	mu          sync.Mutex
 	mounts      map[string]*mountEntry // keyed by the cleaned target path
 	volumeLocks *keyMutex
 	targetLocks *keyMutex
+
+	replaceState
 }
 
 // Config configures a Manager instance.
@@ -97,6 +103,11 @@ func (m *Manager) Mount(req *MountRequest) (*MountResponse, error) {
 		// silently bind-mount onto a dead path. See seaweedfs/seaweedfs-csi-driver#261.
 		select {
 		case <-entry.process.exited:
+			// A live successor serves the mount, or is about to: the
+			// entry is not stale, and a fresh mount would unmount it.
+			if s := liveSuccessor(entry); s != nil {
+				return nil, errTakeoverInProgress(target, s)
+			}
 			glog.Warningf("volume %s previous weed mount process at %s has exited; replacing stale entry with a fresh mount", entry.volumeID, target)
 			// Wait for wait()'s post-exit cleanup (FUSE unmount) to finish
 			// so ensureTargetClean below sees a quiescent path.
@@ -107,7 +118,7 @@ func (m *Manager) Mount(req *MountRequest) (*MountResponse, error) {
 				return nil, fmt.Errorf("target %s is already mounted by volume %s", target, entry.volumeID)
 			}
 			if entry.process.takingOver.Load() {
-				return nil, errTakeoverInProgress(target, entry)
+				return nil, errTakeoverInProgress(target, entry.process)
 			}
 			glog.Infof("volume %s already mounted at %s", req.VolumeID, target)
 			return &MountResponse{LocalSocket: entry.localSocket}, nil
@@ -132,7 +143,7 @@ func (m *Manager) Mount(req *MountRequest) (*MountResponse, error) {
 	// crashes on its own (e.g. backend errors) leaves a stale entry
 	// that fools later Mount calls into reporting success without
 	// starting a new process.
-	go m.watchProcessExit(target, entry)
+	go m.watchProcessExit(target, entry, entry.process)
 
 	glog.Infof("started weed mount process for volume %s at %s", req.VolumeID, target)
 	return &MountResponse{LocalSocket: entry.localSocket}, nil
@@ -142,7 +153,8 @@ func (m *Manager) Mount(req *MountRequest) (*MountResponse, error) {
 // local socket or the cache directory of req. A second weed mount would take
 // the socket over from the first one, and unmounting either of them removes
 // the shared cache directory. Entries whose process has already exited are
-// dropped, as Mount does with a stale entry at its own target. The caller
+// dropped, as Mount does with a stale entry at its own target, unless a live
+// successor of the process serves the mount. The caller
 // holds the volume lock of req, so the check is atomic against the volume's
 // own mounts; different volumes do not share these paths, because the node
 // plugin derives both from the volume ID.
@@ -169,7 +181,12 @@ func (m *Manager) reclaimResources(req *MountRequest) error {
 		}
 		select {
 		case <-entry.process.exited:
-			stale = append(stale, staleMount{target: target, entry: entry})
+			if liveSuccessor(entry) == nil {
+				stale = append(stale, staleMount{target: target, entry: entry})
+				continue
+			}
+			m.mu.Unlock()
+			return fmt.Errorf("volume %s mounted at %s already uses %s; each mount needs its own local socket and cache dir", entry.volumeID, target, resource)
 		default:
 			m.mu.Unlock()
 			return fmt.Errorf("volume %s mounted at %s already uses %s; each mount needs its own local socket and cache dir", entry.volumeID, target, resource)
@@ -185,16 +202,39 @@ func (m *Manager) reclaimResources(req *MountRequest) error {
 	return nil
 }
 
-// watchProcessExit removes the entry at target once its weed mount
-// process has finished exiting. It is safe to run concurrently with
-// Unmount: if Unmount has already removed the entry (or replaced it
-// with a fresh mount), the identity check ensures we leave the new
-// entry alone.
-func (m *Manager) watchProcessExit(target string, entry *mountEntry) {
-	<-entry.process.done
-	if m.removeMount(target, entry) {
-		glog.Infof("removed mount entry for volume %s at %s after weed mount process exited", entry.volumeID, target)
+// watchProcessExit settles the entry at target once process, which was its
+// process, has finished exiting. If the entry has a live successor and process
+// handed the mount over, the successor becomes the entry's process; otherwise
+// the entry is removed. It takes the locks that change an entry's process, so
+// it acts on a consistent entry, and it is safe to run concurrently with
+// Unmount: if Unmount has removed the entry, replaced it with a fresh mount, or
+// a replacement has moved the mount to another process, the identity checks
+// leave the new state alone.
+func (m *Manager) watchProcessExit(target string, entry *mountEntry, process *weedMountProcess) {
+	<-process.done
+	volumeLock := m.volumeLocks.get(entry.volumeID)
+	volumeLock.Lock()
+	defer volumeLock.Unlock()
+	targetLock := m.targetLocks.get(target)
+	targetLock.Lock()
+	defer targetLock.Unlock()
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.mounts[target] != entry || entry.process != process {
+		return
 	}
+	if s := liveSuccessor(entry); s != nil {
+		// A process that died without handing the mount over leaves it to
+		// the successor, which serves it once it listens on the handover
+		// socket, or ends the entry when it exits (see watchLateReplace).
+		if process.handedOver {
+			m.promote(target, entry, s)
+		}
+		return
+	}
+	delete(m.mounts, target)
+	glog.Infof("removed mount entry for volume %s at %s after weed mount process exited", entry.volumeID, target)
 }
 
 // Unmount terminates the weed mount process at the requested target. A
@@ -247,6 +287,22 @@ func (m *Manager) Unmount(req *UnmountRequest) (*UnmountResponse, error) {
 		return nil, fmt.Errorf("target %s is mounted by volume %s, not %s", target, entry.volumeID, req.VolumeID)
 	}
 
+	// A successor that is still taking the mount over goes first. If the
+	// process has handed the mount over, the successor serves it and stops
+	// like any process that serves a mount.
+	if s := liveSuccessor(entry); s != nil {
+		select {
+		case <-entry.process.done:
+			if entry.process.handedOver {
+				s.takingOver.Store(false)
+			}
+		default:
+		}
+		if err := s.stop(); err != nil {
+			return nil, err
+		}
+	}
+
 	// Note: We don't explicitly unmount here because weedMountProcess.wait()
 	// handles the unmount when the process terminates (either gracefully or forcefully).
 	// This centralizes unmount logic and avoids potential race conditions.
@@ -291,6 +347,10 @@ func (m *Manager) Mounted(req *MountedRequest) (*MountedResponse, error) {
 	}
 	select {
 	case <-entry.process.exited:
+		// Its successor serves the mount, or is taking it over.
+		if s := liveSuccessor(entry); s != nil {
+			return &MountedResponse{Mounted: !s.takingOver.Load(), TakingOver: s.takingOver.Load()}, nil
+		}
 		return &MountedResponse{}, nil
 	default:
 		// A process that is still taking over does not serve the mount
@@ -304,19 +364,28 @@ func (m *Manager) Mounted(req *MountedRequest) (*MountedResponse, error) {
 
 // List returns the mounts the service holds: those of its weed mount processes
 // that are alive, a process still taking a mount over included, since the
-// service holds it either way once that ends. It also names the weed binary
+// service holds it either way once that ends, and those whose process has
+// exited but whose successor is alive. It also names the weed binary
 // each of them runs and the one a new mount would run.
 func (m *Manager) List(*ListRequest) (*ListResponse, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	resp := &ListResponse{Mounts: []ListedMount{}}
 	for target, entry := range m.mounts {
+		listed := ListedMount{VolumeID: entry.volumeID, TargetPath: target, WeedBinary: entry.process.binary}
+		successor := liveSuccessor(entry)
+		if successor != nil {
+			listed.Replacing = true
+		}
 		select {
 		case <-entry.process.exited:
-			continue
+			if successor == nil {
+				continue
+			}
+			listed.WeedBinary = successor.binary
 		default:
 		}
-		resp.Mounts = append(resp.Mounts, ListedMount{VolumeID: entry.volumeID, TargetPath: target, WeedBinary: entry.process.binary})
+		resp.Mounts = append(resp.Mounts, listed)
 	}
 	slices.SortFunc(resp.Mounts, func(a, b ListedMount) int { return strings.Compare(a.TargetPath, b.TargetPath) })
 	if binary, _, err := resolveWeedBinary(m.weedBinary); err == nil {
@@ -327,8 +396,23 @@ func (m *Manager) List(*ListRequest) (*ListResponse, error) {
 
 // errTakeoverInProgress is the answer to a request for a target that a
 // process of the service is still taking over.
-func errTakeoverInProgress(target string, entry *mountEntry) error {
-	return fmt.Errorf("a takeover of %s (weed mount pid %d) is still in progress", target, entry.process.cmd.Process.Pid)
+func errTakeoverInProgress(target string, process *weedMountProcess) error {
+	return fmt.Errorf("a takeover of %s (weed mount pid %d) is still in progress", target, process.cmd.Process.Pid)
+}
+
+// liveSuccessor returns the successor of the entry if its process is alive.
+// The caller holds the volume lock and the target lock of the entry, or mu.
+func liveSuccessor(entry *mountEntry) *weedMountProcess {
+	s := entry.successor
+	if s == nil {
+		return nil
+	}
+	select {
+	case <-s.exited:
+		return nil
+	default:
+		return s
+	}
 }
 
 func (m *Manager) getMount(target string) *mountEntry {
@@ -404,6 +488,7 @@ func (m *Manager) startMount(req *MountRequest, target string) (*mountEntry, err
 		targetPath:  target,
 		cacheDir:    cacheDir,
 		localSocket: localSocket,
+		args:        slices.Clone(args),
 		process:     process,
 	}, nil
 }
@@ -460,7 +545,14 @@ type mountEntry struct {
 	targetPath  string
 	cacheDir    string
 	localSocket string
-	process     *weedMountProcess
+	// args are the arguments of the weed mount, so that the service can start
+	// the same mount again.
+	args []string
+	// process serves the mount. successor is a process that is taking the
+	// mount over from it, for a move to another weed binary. Both change only
+	// with the volume lock, the target lock and Manager.mu held.
+	process   *weedMountProcess
+	successor *weedMountProcess
 }
 
 type weedMountProcess struct {
@@ -482,6 +574,10 @@ type weedMountProcess struct {
 	// another weed mount process still serves. Such a process never
 	// unmounts the target when it exits: the old process keeps serving it.
 	takingOver atomic.Bool
+	// handedOver is set before done is closed if another weed mount process
+	// served the target when this one exited. Read it only after done is
+	// closed.
+	handedOver bool
 	// handoverSocket is the socket on which a weed mount with this local
 	// socket answers a successor. Empty when the local socket is unknown.
 	handoverSocket string
@@ -611,8 +707,9 @@ func (p *weedMountProcess) wait() {
 
 	// Brief delay to allow FUSE cleanup and pending I/O to complete before unmounting
 	time.Sleep(100 * time.Millisecond)
+	p.handedOver = p.servedByAnother(err)
 	switch {
-	case p.servedByAnother(err):
+	case p.handedOver:
 		glog.Infof("weed mount (pid: %d) exited and another weed mount process serves %s now: not unmounting it", p.cmd.Process.Pid, p.target)
 	case p.takingOver.Load():
 		// Nobody serves the mount that this process was to take over:

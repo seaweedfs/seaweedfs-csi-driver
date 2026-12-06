@@ -35,7 +35,7 @@ func TestWatchProcessExitRemovesStaleEntry(t *testing.T) {
 	}
 	m.mounts["/tmp/test-target"] = entry
 
-	go m.watchProcessExit("/tmp/test-target", entry)
+	go m.watchProcessExit("/tmp/test-target", entry, process)
 
 	// Sanity: entry is still tracked while the process is alive.
 	if got := m.getMount("/tmp/test-target"); got != entry {
@@ -91,7 +91,7 @@ func TestWatchProcessExitLeavesReplacedEntry(t *testing.T) {
 
 	watcherDone := make(chan struct{})
 	go func() {
-		m.watchProcessExit("/tmp/test-target", oldEntry)
+		m.watchProcessExit("/tmp/test-target", oldEntry, oldProcess)
 		close(watcherDone)
 	}()
 

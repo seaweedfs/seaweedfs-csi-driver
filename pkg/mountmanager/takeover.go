@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -52,6 +53,9 @@ func (m *Manager) Takeover(req *MountRequest) (*MountResponse, error) {
 	if entry := m.getMount(target); entry != nil {
 		select {
 		case <-entry.process.exited:
+			if s := liveSuccessor(entry); s != nil {
+				return nil, errTakeoverInProgress(target, s)
+			}
 			glog.Warningf("volume %s previous weed mount process at %s has exited; replacing stale entry", entry.volumeID, target)
 			<-entry.process.done
 			m.removeMount(target, entry)
@@ -60,7 +64,7 @@ func (m *Manager) Takeover(req *MountRequest) (*MountResponse, error) {
 				return nil, fmt.Errorf("target %s is already mounted by volume %s", target, entry.volumeID)
 			}
 			if entry.process.takingOver.Load() {
-				return nil, errTakeoverInProgress(target, entry)
+				return nil, errTakeoverInProgress(target, entry.process)
 			}
 			glog.Infof("volume %s already mounted at %s", req.VolumeID, target)
 			return &MountResponse{LocalSocket: entry.localSocket}, nil
@@ -91,12 +95,13 @@ func (m *Manager) Takeover(req *MountRequest) (*MountResponse, error) {
 		targetPath:  target,
 		cacheDir:    req.CacheDir,
 		localSocket: req.LocalSocket,
+		args:        slices.Clone(req.MountArgs),
 		process:     process,
 	}
 	m.mu.Lock()
 	m.mounts[target] = entry
 	m.mu.Unlock()
-	go m.watchProcessExit(target, entry)
+	go m.watchProcessExit(target, entry, process)
 
 	if err := waitForTakeover(process, HandoverSocketPath(req.LocalSocket)); err != nil {
 		select {
