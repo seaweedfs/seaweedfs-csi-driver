@@ -127,6 +127,12 @@ func watchers() int {
 	return strings.Count(string(buf), "(*Manager).watchProcessExit(")
 }
 
+func withPredecessorExitTimeout(t *testing.T, d time.Duration) {
+	orig := predecessorExitTimeout
+	predecessorExitTimeout = d
+	t.Cleanup(func() { predecessorExitTimeout = orig })
+}
+
 func withLateReplacePoll(t *testing.T, d time.Duration) {
 	orig := lateTakeoverPollInterval
 	lateTakeoverPollInterval = d
@@ -351,6 +357,105 @@ func TestReplaceOneSuccess(t *testing.T) {
 	}
 	if target, err := f.m.replaceOne(); target != "" || err != nil {
 		t.Errorf("a second pass = %q, %v; want nothing", target, err)
+	}
+}
+
+// The successor becomes the process only once the predecessor has finished
+// exiting. Its exit handling unmounts a target it finds served by nobody, so
+// an Unmount and a fresh Mount at the target must not get in before it. The
+// predecessor here takes 500 ms to exit after the handover.
+func TestReplaceSettlesOnceThePredecessorHasExited(t *testing.T) {
+	f := newReplaceFixture(t, "handoverslow")
+	old, _ := f.state(f.target)
+	pointLink(t, f.link, weedCopy(t, "b"))
+	t.Setenv(fakeWeedModeEnv, "handover")
+
+	if target, err := f.m.replaceOne(); target != f.target || err != nil {
+		t.Fatalf("pass = %q, %v", target, err)
+	}
+	if !isDone(old) {
+		t.Fatal("the successor became the process before the predecessor had finished exiting")
+	}
+	if now, succ := f.state(f.target); now == old || succ != nil {
+		t.Fatalf("not promoted: process %p (old %p), successor %v", now, old, succ)
+	}
+}
+
+// A predecessor that does not exit after it handed the mount over is stopped
+// once predecessorExitTimeout has passed, and the successor becomes the process.
+func TestReplaceStopsAPredecessorThatDoesNotExit(t *testing.T) {
+	withPredecessorExitTimeout(t, 300*time.Millisecond)
+	f := newReplaceFixture(t, "handoverstay")
+	old, _ := f.state(f.target)
+	pointLink(t, f.link, weedCopy(t, "b"))
+	t.Setenv(fakeWeedModeEnv, "handover")
+
+	if target, err := f.m.replaceOne(); target != f.target || err != nil {
+		t.Fatalf("pass = %q, %v", target, err)
+	}
+	if !isDone(old) {
+		t.Fatal("the predecessor still runs after the move")
+	}
+	if now, succ := f.state(f.target); now == old || succ != nil {
+		t.Fatalf("not promoted: process %p (old %p), successor %v", now, old, succ)
+	}
+	if n := f.unmounts(); n != 0 {
+		t.Errorf("unmounted %d times", n)
+	}
+}
+
+// A late move, whose successor serves only after the takeover timed out, also
+// stops a predecessor that does not exit after the handover, and then settles.
+func TestReplaceLateSuccessStopsAPredecessorThatDoesNotExit(t *testing.T) {
+	withTakeoverTimeout(t, 200*time.Millisecond)
+	withLateReplacePoll(t, 50*time.Millisecond)
+	withPredecessorExitTimeout(t, 300*time.Millisecond)
+	f := newReplaceFixture(t, "handoverstay")
+	old, _ := f.state(f.target)
+	pointLink(t, f.link, weedCopy(t, "b"))
+	t.Setenv(fakeWeedModeEnv, "handoverlate")
+
+	if _, err := f.m.replaceOne(); err == nil {
+		t.Fatal("no timeout")
+	}
+	eventually(t, "promotion", func() bool { p, s := f.state(f.target); return p != old && p != nil && s == nil })
+	if !isDone(old) {
+		t.Fatal("the predecessor still runs after the late move settled")
+	}
+	if n := f.unmounts(); n != 0 {
+		t.Errorf("unmounted %d times", n)
+	}
+}
+
+// A predecessor judged to have handed the mount over because its mount still
+// answered statfs, while the successor does not listen on the handover socket,
+// does not make the successor the process: it has not taken the mount over.
+func TestPredecessorExitDoesNotPromoteASuccessorThatDoesNotServe(t *testing.T) {
+	// The watchers are counted across the test binary.
+	eventually(t, "the exit watchers of earlier tests have ended", func() bool { return watchers() == 0 })
+	f := newReplaceFixtureWithStatfs(t, "bind", nil)
+	old, _ := f.state(f.target)
+	eventually(t, "the fake weed answers on its handover socket", func() bool { return answersHandover(old.handoverSocket) })
+	pointLink(t, f.link, weedCopy(t, "b"))
+	binary, info, err := resolveWeedBinary(f.m.weedBinary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(fakeWeedModeEnv, "hang")
+	_, successor, err := f.m.startSuccessor(f.target, old, binary, info)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	old.stop()
+	if !old.handedOver {
+		t.Fatal("the predecessor was not judged to have handed the mount over; the test does not cover the case")
+	}
+	// Its watcher ends after done; a promotion would start one for the
+	// successor.
+	eventually(t, "the predecessor's watcher has ended without starting another", func() bool { return watchers() == 0 })
+	if now, succ := f.state(f.target); now != old || succ != successor {
+		t.Fatalf("process %p (old %p), successor %p (started %p): a successor that does not serve the mount was promoted", now, old, succ, successor)
 	}
 }
 
