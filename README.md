@@ -254,6 +254,8 @@ directories carry on.
     serving; that mount is tried again after 10 minutes.
   - A mount whose weed has no handover keeps its weed and is not asked; the
     service logs that once.
+  - A mount that another mount service is taking over is left to it: a mount
+    is moved only while its own weed answers on the handover socket.
   - Nothing is moved to a weed without the handover, which would mount the
     target anew instead of taking it over. The service asks each new file once,
     by `weed mount -h`, whose help names the handover socket in every weed that

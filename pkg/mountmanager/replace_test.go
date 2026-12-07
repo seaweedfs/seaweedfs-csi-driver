@@ -4,6 +4,7 @@ package mountmanager
 
 import (
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -457,6 +458,50 @@ func TestMountDoesNotReportAMountWhoseSuccessorDiedDuringTheWait(t *testing.T) {
 	}
 	old.stop()
 	eventually(t, "the exit of the old weed settles the entry", func() bool { p, _ := f.state(f.target); return p == nil })
+}
+
+// A mount whose handover socket another process answers is not moved. A weed
+// that another mount service started for a takeover listens there once it has
+// taken the mount over, while the weed of the entry may still be exiting, and
+// a successor would take the mount from that weed.
+func TestReplaceOneLeavesAMountWhoseHandoverSocketAnotherProcessAnswers(t *testing.T) {
+	withPredecessorExitTimeout(t, time.Second)
+	f := newReplaceFixture(t, "handoverstay")
+	old, _ := f.state(f.target)
+	// The test takes the socket over as a weed does; the old weed runs on.
+	os.Remove(old.handoverSocket)
+	l, err := net.Listen("unix", old.handoverSocket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			c.Close()
+		}
+	}()
+	own, err := os.Stat(old.handoverSocket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pointLink(t, f.link, weedCopy(t, "b"))
+
+	if target, err := f.m.replaceOne(); target != "" || err != nil {
+		t.Errorf("pass = %q, %v; want the mount left alone", target, err)
+	}
+	if now, succ := f.state(f.target); now != old || succ != nil {
+		t.Errorf("process %p (old %p), successor %p: a successor was started", now, old, succ)
+	}
+	if cur, err := os.Stat(old.handoverSocket); err != nil || !os.SameFile(own, cur) {
+		t.Error("the handover socket was taken from the process that answers on it")
+	}
+	if !f.m.noHandover[old] {
+		t.Error("it was not logged that the mount keeps its weed")
+	}
 }
 
 // A predecessor judged to have handed the mount over because its mount still
