@@ -256,6 +256,28 @@ func (m *Manager) promote(target string, entry *mountEntry, successor *weedMount
 		successor.cmd.Process.Pid, successor.binary, entry.volumeID, target, previous.cmd.Process.Pid, previous.binary)
 }
 
+// promoteServing makes successor the process of the entry, after the exit of
+// previous, its process, once successor has been found listening on the
+// handover socket. That was asked without m.mu: a successor that has exited
+// since leaves nothing to serve the mount, and the entry ends. The caller holds
+// the volume lock and the target lock of the entry, and not m.mu.
+func (m *Manager) promoteServing(target string, entry *mountEntry, previous, successor *weedMountProcess) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.mounts[target] != entry || entry.process != previous || entry.successor != successor {
+		return
+	}
+	select {
+	case <-successor.exited:
+		entry.successor = nil
+		delete(m.mounts, target)
+		glog.Warningf("weed mount process (pid: %d) that took the mount of volume %s at %s over exited before it became its process; removed the mount entry",
+			successor.cmd.Process.Pid, entry.volumeID, target)
+	default:
+		m.promote(target, entry, successor)
+	}
+}
+
 // settleServing makes the successor the entry's process now that it has taken
 // the mount over, unless the exit of the old process has done that already. An
 // old process that has not finished exiting is left to its exit handling

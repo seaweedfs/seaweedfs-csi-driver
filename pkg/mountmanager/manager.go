@@ -239,11 +239,7 @@ func (m *Manager) watchProcessExit(target string, entry *mountEntry, process *we
 		// dropSuccessor ends the entry once it exits. The socket is asked
 		// without m.mu, which every request takes.
 		if process.handedOver && servesHandover(s) {
-			m.mu.Lock()
-			if m.mounts[target] == entry && entry.process == process && entry.successor == s {
-				m.promote(target, entry, s)
-			}
-			m.mu.Unlock()
+			m.promoteServing(target, entry, process, s)
 		}
 		return
 	}
