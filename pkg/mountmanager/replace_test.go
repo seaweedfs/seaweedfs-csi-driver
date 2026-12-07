@@ -79,6 +79,26 @@ func (f *replaceFixture) adopt(t *testing.T, req *MountRequest) *mountEntry {
 	return entry
 }
 
+// adoptUnwatched is adopt without an exit watcher for the weed, for tests
+// that play the part of that watcher.
+func (f *replaceFixture) adoptUnwatched(t *testing.T, req *MountRequest) *mountEntry {
+	t.Helper()
+	target := filepath.Clean(req.TargetPath)
+	p, err := spawnWeedMount(f.m.weedBinary, "", req.MountArgs, target, req.VolumeID, req.LocalSocket, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { p.stop() })
+	entry := &mountEntry{volumeID: req.VolumeID, targetPath: target, cacheDir: req.CacheDir, localSocket: req.LocalSocket, args: req.MountArgs, process: p}
+	f.m.mu.Lock()
+	f.m.mounts[target] = entry
+	f.m.mu.Unlock()
+	if strings.HasPrefix(os.Getenv(fakeWeedModeEnv), "handover") {
+		eventually(t, "the fake weed answers on its handover socket", func() bool { return answersHandover(p.handoverSocket) })
+	}
+	return entry
+}
+
 // state returns the process and successor of the entry at target.
 func (f *replaceFixture) state(target string) (process, successor *weedMountProcess) {
 	f.m.mu.Lock()
@@ -523,21 +543,11 @@ func TestSettleFailsWhenTheSuccessorExitedAfterTheHandover(t *testing.T) {
 
 	t.Run("old weed's exit left the entry to the move", func(t *testing.T) {
 		f := newReplaceFixture(t, "handoverstay")
-		req := f.second()
-		target := filepath.Clean(req.TargetPath)
 		// An entry without an exit watcher stands for one whose old weed's
 		// exit handling has run while the successor was alive, and has left
 		// the entry to the move.
-		old, err := spawnWeedMount(f.m.weedBinary, "", req.MountArgs, target, req.VolumeID, req.LocalSocket, false)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { old.stop() })
-		entry := &mountEntry{volumeID: req.VolumeID, targetPath: target, cacheDir: req.CacheDir, localSocket: req.LocalSocket, args: req.MountArgs, process: old}
-		f.m.mu.Lock()
-		f.m.mounts[target] = entry
-		f.m.mu.Unlock()
-		eventually(t, "the old weed answers on its handover socket", func() bool { return answersHandover(old.handoverSocket) })
+		entry := f.adoptUnwatched(t, f.second())
+		target, old := entry.targetPath, entry.process
 		_, successor := killedSuccessor(t, f, target, old)
 		old.stop()
 
@@ -623,6 +633,49 @@ func TestPredecessorExitDoesNotPromoteASuccessorThatDoesNotServe(t *testing.T) {
 	eventually(t, "the predecessor's watcher has ended without starting another", func() bool { return watchers() == 0 })
 	if now, succ := f.state(f.target); now != old || succ != successor {
 		t.Fatalf("process %p (old %p), successor %p (started %p): a successor that does not serve the mount was promoted", now, old, succ, successor)
+	}
+}
+
+// A successor that the exit watcher of the predecessor found listening on the
+// handover socket, and that exits before the watcher takes m.mu again, is not
+// promoted: nothing serves the mount, and the entry ends.
+func TestPredecessorExitDoesNotPromoteASuccessorThatExitedSince(t *testing.T) {
+	f := newReplaceFixture(t, "handoverstay")
+	// The test plays the part of the exit watcher of the old weed.
+	entry := f.adoptUnwatched(t, f.second())
+	target, old := entry.targetPath, entry.process
+	pointLink(t, f.link, weedCopy(t, "b"))
+	binary, info, err := resolveWeedBinary(f.m.weedBinary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(fakeWeedModeEnv, "handover")
+	_, successor, err := f.m.startSuccessor(target, old, binary, info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the successor serves the mount", func() bool { return servesHandover(successor) })
+	old.stop()
+	if !old.handedOver {
+		t.Fatal("the old weed was not judged to have handed the mount over; the test does not cover the case")
+	}
+	// The watcher finds the successor listening, and the successor exits
+	// before the watcher takes m.mu again.
+	if !servesHandover(successor) {
+		t.Fatal("the successor does not listen on the handover socket")
+	}
+	successor.cmd.Process.Kill()
+	<-successor.done
+
+	volumeLock := f.m.volumeLocks.get(entry.volumeID)
+	volumeLock.Lock()
+	defer volumeLock.Unlock()
+	targetLock := f.m.targetLocks.get(target)
+	targetLock.Lock()
+	defer targetLock.Unlock()
+	f.m.promoteServing(target, entry, old, successor)
+	if p, _ := f.state(target); p != nil {
+		t.Errorf("process %p (the successor that exited: %p): the entry of a mount that nothing serves was kept", p, successor)
 	}
 }
 
