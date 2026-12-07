@@ -11,8 +11,10 @@ Init container that puts the weed of the mount service image on the node: it
 copies /usr/bin/weed to <socketDir>/bin/weed-<first 16 hex digits of its
 sha256> and points the link <socketDir>/bin/weed at that file. The mount
 service starts weed from the link, and when the link changes it moves its
-mounts to the new weed through the weed handover. Weeds of other images are
-removed; a weed mount that runs one keeps it until it exits.
+mounts to the new weed through the weed handover. The weed the link named
+before is kept for a mount service that resolved the link just before it
+changed; older weeds are removed, and a weed mount that runs one keeps it
+until it exits.
 The node plugin pods publish the weed of their image ("publish" true). A mount
 service pod stages its weed only when no complete weed is staged: it is not
 replaced on an upgrade, so when it starts again, after a node restart for
@@ -59,10 +61,11 @@ Takes (dict "root" $ "socketDir" <mount socket dir> "publish" <bool>).
         chmod 0755 "$tmp"
         mv -f "$tmp" "$dir/$weed"
       fi
+      prev=$(readlink "$dir/weed" 2>/dev/null || true)
       ln -s "$weed" "$tmp"
       mv -f "$tmp" "$dir/weed"
       for f in "$dir"/weed-*; do
-        [ "$f" = "$dir/$weed" ] || rm -f "$f"
+        [ "$f" = "$dir/$weed" ] || [ "$f" = "$dir/$prev" ] || rm -f "$f"
       done
       echo "weed mounts on this node start $dir/$weed"
   volumeMounts:
