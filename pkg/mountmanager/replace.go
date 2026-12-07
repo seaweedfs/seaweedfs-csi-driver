@@ -213,8 +213,16 @@ func (m *Manager) startSuccessor(target string, expected *weedMountProcess, bina
 	if !process.outdated(binary, info) {
 		return nil, nil, fmt.Errorf("the weed mount at %s runs %s: %w", target, process.binary, errNotReplaceable)
 	}
-	if !answersHandover(process.handoverSocket) {
+	// The weed of the entry must be the one that answers. A weed that another
+	// mount service started for a takeover listens on the socket once it has
+	// taken the mount over, while the weed of the entry may still be exiting:
+	// a successor would take the mount from that weed.
+	listener, err := handoverListenerPid(process.handoverSocket)
+	if err != nil {
 		return nil, nil, fmt.Errorf("volume %s at %s: %w", entry.volumeID, target, errNoHandover)
+	}
+	if listener != process.cmd.Process.Pid {
+		return nil, nil, fmt.Errorf("another process than the weed mount (pid: %d) answers on the handover socket of the mount at %s: %w", process.cmd.Process.Pid, target, errNoHandover)
 	}
 
 	// The file that was checked is the one that is started, even if the link
