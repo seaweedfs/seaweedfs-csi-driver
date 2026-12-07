@@ -136,7 +136,8 @@ func (m *Manager) binaryHasHandover(path string, info os.FileInfo) bool {
 // entry's successor keeps fresh mounts and other moves of the target away.
 // If the new process exits first, the old one keeps serving, and if the time
 // is up the successor stays tracked, as a takeover that timed out does, and
-// watchLateReplace settles it.
+// watchLateReplace settles it. If it exits after it took the mount over,
+// before the move has settled, the move fails: nothing serves the mount.
 //
 // A mount whose weed does not answer on its handover socket is not asked;
 // that is errNoHandover. A mount that is not to be replaced, because another
@@ -158,7 +159,9 @@ func (m *Manager) replace(target string, expected *weedMountProcess, binary stri
 		return fmt.Errorf("moving the mount of volume %s at %s to %s: %w", entry.volumeID, target, successor.binary, err)
 	}
 	awaitPredecessor(expected, predecessorExitTimeout)
-	m.settleServing(target, entry, successor)
+	if err := m.settleServing(target, entry, successor); err != nil {
+		return fmt.Errorf("moving the mount of volume %s at %s to %s: %w", entry.volumeID, target, successor.binary, err)
+	}
 	return nil
 }
 
@@ -253,12 +256,14 @@ func (m *Manager) promote(target string, entry *mountEntry, successor *weedMount
 		successor.cmd.Process.Pid, successor.binary, entry.volumeID, target, previous.cmd.Process.Pid, previous.binary)
 }
 
-// settleServing makes the successor the entry's process now that it serves the
-// mount, unless the exit of the old process has done that already, or the
-// mount has been unmounted meanwhile. An old process that has not finished
-// exiting is left to its exit handling (watchProcessExit), which promotes the
-// successor once it has run.
-func (m *Manager) settleServing(target string, entry *mountEntry, successor *weedMountProcess) {
+// settleServing makes the successor the entry's process now that it has taken
+// the mount over, unless the exit of the old process has done that already. An
+// old process that has not finished exiting is left to its exit handling
+// (watchProcessExit), which promotes the successor once it has run. If the
+// successor has exited since, nothing serves the mount and the move fails: the
+// exit of the old process ends the entry, or this does if that has run
+// already; until then Mount and Mounted answer that a takeover is in progress.
+func (m *Manager) settleServing(target string, entry *mountEntry, successor *weedMountProcess) error {
 	volumeLock := m.volumeLocks.get(entry.volumeID)
 	volumeLock.Lock()
 	defer volumeLock.Unlock()
@@ -267,8 +272,25 @@ func (m *Manager) settleServing(target string, entry *mountEntry, successor *wee
 	defer targetLock.Unlock()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.mounts[target] != entry || entry.successor != successor {
-		return
+	current := m.mounts[target] == entry
+	select {
+	case <-successor.exited:
+		if current && entry.successor == successor {
+			select {
+			case <-entry.process.done:
+				entry.successor = nil
+				delete(m.mounts, target)
+			default:
+			}
+		}
+		return fmt.Errorf("weed mount process (pid: %d) that took the mount at %s over has exited", successor.cmd.Process.Pid, target)
+	default:
+	}
+	if current && entry.process == successor {
+		return nil
+	}
+	if !current || entry.successor != successor {
+		return fmt.Errorf("the mount at %s was unmounted or replaced while it moved", target)
 	}
 	select {
 	case <-entry.process.done:
@@ -277,6 +299,7 @@ func (m *Manager) settleServing(target string, entry *mountEntry, successor *wee
 		glog.Warningf("weed mount (pid: %d) that the mount at %s moved from has not exited; its successor (pid: %d) serves the mount and becomes its process when it does",
 			entry.process.cmd.Process.Pid, target, successor.cmd.Process.Pid)
 	}
+	return nil
 }
 
 // dropSuccessor forgets a successor that exited before it took the mount
@@ -322,7 +345,9 @@ func (m *Manager) watchLateReplace(target string, entry *mountEntry, previous, s
 		}
 		if listener, err := handoverListenerPid(successor.handoverSocket); err == nil && listener == pid {
 			awaitPredecessor(previous, exitTimeout)
-			m.settleServing(target, entry, successor)
+			if err := m.settleServing(target, entry, successor); err != nil {
+				glog.Warningf("moving the mount of volume %s at %s to %s: %v", entry.volumeID, target, successor.binary, err)
+			}
 			return
 		}
 		m.mu.Lock()

@@ -460,6 +460,96 @@ func TestMountDoesNotReportAMountWhoseSuccessorDiedDuringTheWait(t *testing.T) {
 	eventually(t, "the exit of the old weed settles the entry", func() bool { p, _ := f.state(f.target); return p == nil })
 }
 
+// A successor that exits after it took the mount over, before the move has
+// settled, does not become the entry's process, and the move fails: nothing
+// serves the mount. While the old weed runs, the entry stays as it is, so that
+// Mounted answers that the volume is not mounted, and the exit of the old weed
+// ends it. If that exit has ended the entry already, the move fails all the
+// same. If the exit handling of the old weed ran while the successor was alive
+// and left the entry to the move, the move ends it.
+func TestSettleFailsWhenTheSuccessorExitedAfterTheHandover(t *testing.T) {
+	// killedSuccessor starts a successor for the mount at target that old
+	// serves, waits until it serves the mount, and kills it.
+	killedSuccessor := func(t *testing.T, f *replaceFixture, target string, old *weedMountProcess) (*mountEntry, *weedMountProcess) {
+		t.Helper()
+		pointLink(t, f.link, weedCopy(t, "b"))
+		binary, info, err := resolveWeedBinary(f.m.weedBinary)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv(fakeWeedModeEnv, "handover")
+		entry, successor, err := f.m.startSuccessor(target, old, binary, info)
+		if err != nil {
+			t.Fatal(err)
+		}
+		eventually(t, "the successor serves the mount", func() bool { return servesHandover(successor) })
+		successor.cmd.Process.Kill()
+		<-successor.done
+		return entry, successor
+	}
+
+	t.Run("old weed runs", func(t *testing.T) {
+		f := newReplaceFixture(t, "handoverstay")
+		old, _ := f.state(f.target)
+		entry, successor := killedSuccessor(t, f, f.target, old)
+
+		if err := f.m.settleServing(f.target, entry, successor); err == nil {
+			t.Error("the move settled on a successor that has exited")
+		}
+		if now, succ := f.state(f.target); now != old || succ != successor {
+			t.Errorf("process %p (old %p), successor %p (exited %p): the entry changed while the old weed runs", now, old, succ, successor)
+		}
+		if resp, err := f.m.Mounted(&MountedRequest{VolumeID: "vol", TargetPath: f.target}); err != nil || resp.Mounted {
+			t.Errorf("mounted = %+v, %v", resp, err)
+		}
+		old.stop()
+		eventually(t, "the exit of the old weed ends the entry", func() bool { p, _ := f.state(f.target); return p == nil })
+	})
+
+	t.Run("old weed's exit ended the entry", func(t *testing.T) {
+		f := newReplaceFixture(t, "handoverstay")
+		old, _ := f.state(f.target)
+		entry, successor := killedSuccessor(t, f, f.target, old)
+		old.stop()
+		eventually(t, "the exit of the old weed ends the entry", func() bool { p, _ := f.state(f.target); return p == nil })
+
+		if err := f.m.settleServing(f.target, entry, successor); err == nil {
+			t.Error("the move settled on a successor that has exited")
+		}
+		if p, _ := f.state(f.target); p != nil {
+			t.Errorf("the entry came back with process %p", p)
+		}
+	})
+
+	t.Run("old weed's exit left the entry to the move", func(t *testing.T) {
+		f := newReplaceFixture(t, "handoverstay")
+		req := f.second()
+		target := filepath.Clean(req.TargetPath)
+		// An entry without an exit watcher stands for one whose old weed's
+		// exit handling has run while the successor was alive, and has left
+		// the entry to the move.
+		old, err := spawnWeedMount(f.m.weedBinary, "", req.MountArgs, target, req.VolumeID, req.LocalSocket, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { old.stop() })
+		entry := &mountEntry{volumeID: req.VolumeID, targetPath: target, cacheDir: req.CacheDir, localSocket: req.LocalSocket, args: req.MountArgs, process: old}
+		f.m.mu.Lock()
+		f.m.mounts[target] = entry
+		f.m.mu.Unlock()
+		eventually(t, "the old weed answers on its handover socket", func() bool { return answersHandover(old.handoverSocket) })
+		_, successor := killedSuccessor(t, f, target, old)
+		old.stop()
+
+		if err := f.m.settleServing(target, entry, successor); err == nil {
+			t.Error("the move settled on a successor that has exited")
+		}
+		if p, _ := f.state(target); p != nil {
+			t.Errorf("the entry of a mount that nothing serves was kept, with process %p", p)
+		}
+	})
+}
+
 // A mount whose handover socket another process answers is not moved. A weed
 // that another mount service started for a takeover listens there once it has
 // taken the mount over, while the weed of the entry may still be exiting, and
