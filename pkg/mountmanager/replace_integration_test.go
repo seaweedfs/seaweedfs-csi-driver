@@ -26,7 +26,7 @@ import (
 // exit with status 0, and only the new weed's cache directory may be left.
 //
 // It needs root (weed mounts directly), /dev/fuse, and a weed with the mount
-// handover in WEED_BINARY.
+// handover in WEED_BINARY, and skips without them.
 //
 // Run with: sudo WEED_BINARY=/path/to/weed go test -tags integration -run TestIntegrationReplace ./pkg/mountmanager/
 func TestIntegrationReplaceMovesALiveMountToAnotherWeed(t *testing.T) {
@@ -37,6 +37,14 @@ func TestIntegrationReplaceMovesALiveMountToAnotherWeed(t *testing.T) {
 	}
 	if _, err := os.Stat("/dev/fuse"); err != nil {
 		t.Skip("no /dev/fuse")
+	}
+	info, err := os.Stat(weed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The manager moves a mount only to a weed with the handover.
+	if !new(Manager).binaryHasHandover(weed, info) {
+		t.Skipf("%s has no mount handover: the test needs a weed with it", weed)
 	}
 
 	// The paths below are compared with resolved ones (/proc/<pid>/exe, /list).
