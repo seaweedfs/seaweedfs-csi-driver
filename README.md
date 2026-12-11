@@ -450,6 +450,12 @@ Notes:
   `jwt.filer_signing.key` / `jwt.filer_signing.read.key` from the mounted
   `security.toml`; the chart mounts it into both plugin containers. Set
   `vacStore.useTls` so the tokens are not sent over plain HTTP.
+- A filer whose HTTP port requires client certificates (`[https.filer]`
+  without `disable_tls_verify_client_cert`) needs `vacStore.useTls` and an
+  `[https.client]` `cert` / `key` pair in that `security.toml` (or the
+  `WEED_HTTPS_CLIENT_CERT` / `WEED_HTTPS_CLIENT_KEY` env vars); the store
+  presents it like every other SeaweedFS HTTP client. With `tlsSecret` set
+  the pair can point at `/var/run/secrets/app/tls/tls.crt` and `tls.key`.
 - The cluster's `csi-resizer` must support VolumeAttributesClass against the
   k8s API version in use: released v1.14.0 still watches the
   `storage.k8s.io/v1beta1` API removed in Kubernetes 1.34 — use a build from
