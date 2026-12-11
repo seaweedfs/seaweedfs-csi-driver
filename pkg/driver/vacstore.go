@@ -116,19 +116,34 @@ func newFilerVacStore(filers []pb.ServerAddress) (*filerVacStore, error) {
 // inferred from grpc.ca, which configures trust for the filer gRPC port
 // only; the HTTP port may be plain HTTP or terminate TLS elsewhere.
 // CA resolution prefers vac.ca, then grpc.ca; with neither configured the
-// system trust store is used. A configured CA that cannot be loaded is a
-// configuration error, not a reason to silently change the trust policy.
+// system trust store is used. The client certificate for a filer that
+// requires one is the [https.client] cert/key pair, as for every other
+// SeaweedFS HTTP client. A configured CA or client certificate that cannot
+// be loaded is a configuration error, not a reason to silently change the
+// trust policy.
 func vacStoreTLSConfig() (*tls.Config, error) {
 	v := util.GetViper()
 	if !v.GetBool("vac.use_tls") {
 		return nil, nil
+	}
+	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12}
+	certFile, keyFile := v.GetString("https.client.cert"), v.GetString("https.client.key")
+	if certFile != "" || keyFile != "" {
+		if certFile == "" || keyFile == "" {
+			return nil, fmt.Errorf("VAC store client certificate needs both https.client.cert and https.client.key (got cert=%q key=%q)", certFile, keyFile)
+		}
+		certificate, err := tls.LoadX509KeyPair(certFile, keyFile)
+		if err != nil {
+			return nil, fmt.Errorf("could not load VAC store client certificate %s: %w", certFile, err)
+		}
+		tlsConfig.Certificates = []tls.Certificate{certificate}
 	}
 	caFile := v.GetString("vac.ca")
 	if caFile == "" {
 		caFile = v.GetString("grpc.ca")
 	}
 	if caFile == "" {
-		return &tls.Config{MinVersion: tls.VersionTLS12}, nil
+		return tlsConfig, nil
 	}
 	caCert, err := os.ReadFile(caFile)
 	if err != nil {
@@ -138,7 +153,8 @@ func vacStoreTLSConfig() (*tls.Config, error) {
 	if !pool.AppendCertsFromPEM(caCert) {
 		return nil, fmt.Errorf("could not parse VAC store CA %s", caFile)
 	}
-	return &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}, nil
+	tlsConfig.RootCAs = pool
+	return tlsConfig, nil
 }
 
 // roundTrip sends the request to each configured filer until one answers

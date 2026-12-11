@@ -2,14 +2,22 @@ package driver
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/pem"
 	"io"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
@@ -130,6 +138,129 @@ func TestVacStoreUnusableCaFails(t *testing.T) {
 			t.Setenv("WEED_GRPC_CA", "")
 			if _, err := newFilerVacStore([]pb.ServerAddress{"filer:8888"}); err == nil {
 				t.Fatal("expected configuration error for unusable vac.ca")
+			}
+		})
+	}
+}
+
+// writeClientCertificate issues a client certificate signed by a fresh CA
+// and writes the pair as PEM files, returning their paths and the CA.
+func writeClientCertificate(t *testing.T) (certFile, keyFile string, ca *x509.Certificate) {
+	t.Helper()
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caTemplate := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "vac test ca"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		IsCA:                  true,
+		KeyUsage:              x509.KeyUsageCertSign,
+		BasicConstraintsValid: true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTemplate, caTemplate, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ca, err = x509.ParseCertificate(caDER); err != nil {
+		t.Fatal(err)
+	}
+	clientKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientDER, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: "csi"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}, ca, &clientKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(clientKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	certFile, keyFile = filepath.Join(dir, "client.crt"), filepath.Join(dir, "client.key")
+	if err := os.WriteFile(certFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: clientDER}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return certFile, keyFile, ca
+}
+
+// A filer whose HTTP port requires client certificates accepts the VAC store
+// once [https.client] names a certificate its CA trusts.
+func TestVacStorePresentsHttpsClientCertificate(t *testing.T) {
+	certFile, keyFile, ca := writeClientCertificate(t)
+	clientCAs := x509.NewCertPool()
+	clientCAs.AddCert(ca)
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	server.TLS = &tls.Config{ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: clientCAs}
+	server.StartTLS()
+	defer server.Close()
+
+	caFile := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}), 0644); err != nil {
+		t.Fatal(err)
+	}
+	addr := pb.ServerAddress(strings.TrimPrefix(server.URL, "https://"))
+	t.Setenv("WEED_VAC_USE_TLS", "true")
+	t.Setenv("WEED_VAC_CA", caFile)
+	t.Setenv("WEED_GRPC_CA", "")
+
+	t.Run("without client certificate", func(t *testing.T) {
+		t.Setenv("WEED_HTTPS_CLIENT_CERT", "")
+		t.Setenv("WEED_HTTPS_CLIENT_KEY", "")
+		s, err := newFilerVacStore([]pb.ServerAddress{addr})
+		if err != nil {
+			t.Fatalf("newFilerVacStore: %v", err)
+		}
+		if _, err := s.Read(context.Background(), "/buckets/pvc-abc"); err == nil {
+			t.Fatal("expected the handshake to fail without a client certificate")
+		}
+	})
+	t.Run("with client certificate", func(t *testing.T) {
+		t.Setenv("WEED_HTTPS_CLIENT_CERT", certFile)
+		t.Setenv("WEED_HTTPS_CLIENT_KEY", keyFile)
+		s, err := newFilerVacStore([]pb.ServerAddress{addr})
+		if err != nil {
+			t.Fatalf("newFilerVacStore: %v", err)
+		}
+		if _, err := s.Read(context.Background(), "/buckets/pvc-abc"); err != nil {
+			t.Fatalf("request with client certificate: %v", err)
+		}
+	})
+}
+
+func TestVacStoreUnusableClientCertificateFails(t *testing.T) {
+	certFile, keyFile, _ := writeClientCertificate(t)
+	for _, tc := range []struct {
+		name, cert, key string
+	}{
+		{"cert without key", certFile, ""},
+		{"key without cert", "", keyFile},
+		{"missing files", "/does/not/exist.crt", "/does/not/exist.key"},
+		{"mismatched pair", certFile, certFile},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("WEED_VAC_USE_TLS", "true")
+			t.Setenv("WEED_VAC_CA", "")
+			t.Setenv("WEED_GRPC_CA", "")
+			t.Setenv("WEED_HTTPS_CLIENT_CERT", tc.cert)
+			t.Setenv("WEED_HTTPS_CLIENT_KEY", tc.key)
+			if _, err := newFilerVacStore([]pb.ServerAddress{"filer:8888"}); err == nil {
+				t.Fatal("expected configuration error for unusable https.client certificate")
 			}
 		})
 	}
