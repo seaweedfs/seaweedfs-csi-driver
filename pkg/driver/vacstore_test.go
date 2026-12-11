@@ -245,13 +245,15 @@ func TestVacStorePresentsHttpsClientCertificate(t *testing.T) {
 
 func TestVacStoreUnusableClientCertificateFails(t *testing.T) {
 	certFile, keyFile, _ := writeClientCertificate(t)
+	_, otherKeyFile, _ := writeClientCertificate(t)
 	for _, tc := range []struct {
 		name, cert, key string
 	}{
 		{"cert without key", certFile, ""},
 		{"key without cert", "", keyFile},
 		{"missing files", "/does/not/exist.crt", "/does/not/exist.key"},
-		{"mismatched pair", certFile, certFile},
+		{"key file without a key", certFile, certFile},
+		{"key of another certificate", certFile, otherKeyFile},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("WEED_VAC_USE_TLS", "true")
