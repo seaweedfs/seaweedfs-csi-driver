@@ -1,3 +1,5 @@
+//go:build linux
+
 package mountmanager
 
 import (
@@ -15,7 +17,12 @@ func startFakeWeedProcess(t *testing.T, mode string) *weedMountProcess {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { p.cmd.Process.Kill() })
+	// Killed and collected before the fixture's own cleanup restores what
+	// the process's exit handling uses.
+	t.Cleanup(func() {
+		p.cmd.Process.Kill()
+		<-p.done
+	})
 	ready := f.req.LocalSocket + ".ready"
 	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(20 * time.Millisecond) {
 		if _, err := os.Stat(ready); err == nil {
