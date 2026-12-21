@@ -303,7 +303,7 @@ func (m *Manager) Unmount(req *UnmountRequest) (*UnmountResponse, error) {
 	// to it by now.
 	successor := entry.successor
 	if successor != nil {
-		if err := successor.stop(); err != nil {
+		if err := successor.stop(weedStopTimeout); err != nil {
 			return nil, err
 		}
 	}
@@ -311,7 +311,7 @@ func (m *Manager) Unmount(req *UnmountRequest) (*UnmountResponse, error) {
 	// Note: We don't explicitly unmount here because weedMountProcess.wait()
 	// handles the unmount when the process terminates (either gracefully or forcefully).
 	// This centralizes unmount logic and avoids potential race conditions.
-	if err := entry.process.stop(); err != nil {
+	if err := entry.process.stop(weedStopTimeout); err != nil {
 		return nil, err
 	}
 	// A process that handed the mount over to its successor left the target
@@ -641,7 +641,7 @@ func startWeedMountProcess(command string, args []string, target string, volumeI
 	}
 
 	if err := waitForMount(target, 10*time.Second, process); err != nil {
-		if stopErr := process.stop(); stopErr != nil {
+		if stopErr := process.stop(weedQuickStopTimeout); stopErr != nil {
 			glog.Warningf("[%s] failed to stop mount process after mount wait failure: %v", volumeID, stopErr)
 		}
 		return nil, err
@@ -828,7 +828,29 @@ func unmountAfterExit(target string) {
 	}
 }
 
-func (p *weedMountProcess) stop() error {
+// weedFlushBudget is how long weed mount waits on SIGTERM for the flushes of
+// its open files, its asynchronous uploads (-writebackCache) and its pending
+// directory times, as its interrupt hook in weed/mount/weedfs.go does. Past it,
+// weed gives up on what is left and goes on with its exit, so waiting longer
+// for the flushes gains nothing.
+const weedFlushBudget = 30 * time.Second
+
+// weedStopTimeout is how long an unmount waits for a weed mount to exit after
+// SIGTERM before it kills the process: the flush budget of weed and a margin,
+// a judgement rather than a sum, for what weed does after the flushes, such as
+// ending the metadata follow (up to 5 s) and closing and removing its caches.
+// A kill before the flushes end loses the uploads of files the application
+// has closed already, and leaves the caches as a crash does.
+var weedStopTimeout = weedFlushBudget + 10*time.Second
+
+// weedQuickStopTimeout is how long a stop waits for a weed mount that has
+// nothing left to flush: one whose mount never came up, or a predecessor that
+// handed its mount over and has had predecessorExitTimeout to exit by itself.
+const weedQuickStopTimeout = 5 * time.Second
+
+// stop sends SIGTERM to the weed mount process and waits up to wait for it to
+// exit, then kills it.
+func (p *weedMountProcess) stop(wait time.Duration) error {
 	select {
 	case <-p.exited:
 		// Nothing left to signal; wait() finishes the cleanup.
@@ -841,7 +863,7 @@ func (p *weedMountProcess) stop() error {
 	select {
 	case <-p.done:
 		return nil
-	case <-time.After(5 * time.Second):
+	case <-time.After(wait):
 	}
 
 	if err := p.cmd.Process.Kill(); err != nil {

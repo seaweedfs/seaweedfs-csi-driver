@@ -69,7 +69,7 @@ func (f *replaceFixture) adopt(t *testing.T, req *MountRequest) *mountEntry {
 		f.m.mu.Unlock()
 		for _, q := range processes {
 			if q != nil {
-				q.stop()
+				q.stop(weedQuickStopTimeout)
 			}
 		}
 	})
@@ -88,7 +88,7 @@ func (f *replaceFixture) adoptUnwatched(t *testing.T, req *MountRequest) *mountE
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { p.stop() })
+	t.Cleanup(func() { p.stop(weedQuickStopTimeout) })
 	entry := &mountEntry{volumeID: req.VolumeID, targetPath: target, cacheDir: req.CacheDir, localSocket: req.LocalSocket, args: req.MountArgs, process: p}
 	f.m.mu.Lock()
 	f.m.mounts[target] = entry
@@ -476,7 +476,7 @@ func TestMountDoesNotReportAMountWhoseSuccessorDiedDuringTheWait(t *testing.T) {
 	if resp, err := f.m.Mounted(&MountedRequest{VolumeID: "vol", TargetPath: f.target}); err != nil || resp.Mounted {
 		t.Errorf("mounted = %+v, %v", resp, err)
 	}
-	old.stop()
+	old.stop(weedQuickStopTimeout)
 	eventually(t, "the exit of the old weed settles the entry", func() bool { p, _ := f.state(f.target); return p == nil })
 }
 
@@ -522,7 +522,7 @@ func TestSettleFailsWhenTheSuccessorExitedAfterTheHandover(t *testing.T) {
 		if resp, err := f.m.Mounted(&MountedRequest{VolumeID: "vol", TargetPath: f.target}); err != nil || resp.Mounted {
 			t.Errorf("mounted = %+v, %v", resp, err)
 		}
-		old.stop()
+		old.stop(weedQuickStopTimeout)
 		eventually(t, "the exit of the old weed ends the entry", func() bool { p, _ := f.state(f.target); return p == nil })
 	})
 
@@ -530,7 +530,7 @@ func TestSettleFailsWhenTheSuccessorExitedAfterTheHandover(t *testing.T) {
 		f := newReplaceFixture(t, "handoverstay")
 		old, _ := f.state(f.target)
 		entry, successor := killedSuccessor(t, f, f.target, old)
-		old.stop()
+		old.stop(weedQuickStopTimeout)
 		eventually(t, "the exit of the old weed ends the entry", func() bool { p, _ := f.state(f.target); return p == nil })
 
 		if err := f.m.settleServing(f.target, entry, successor); err == nil {
@@ -549,7 +549,7 @@ func TestSettleFailsWhenTheSuccessorExitedAfterTheHandover(t *testing.T) {
 		entry := f.adoptUnwatched(t, f.second())
 		target, old := entry.targetPath, entry.process
 		_, successor := killedSuccessor(t, f, target, old)
-		old.stop()
+		old.stop(weedQuickStopTimeout)
 
 		if err := f.m.settleServing(target, entry, successor); err == nil {
 			t.Error("the move settled on a successor that has exited")
@@ -624,7 +624,7 @@ func TestPredecessorExitDoesNotPromoteASuccessorThatDoesNotServe(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	old.stop()
+	old.stop(weedQuickStopTimeout)
 	if !old.handedOver {
 		t.Fatal("the predecessor was not judged to have handed the mount over; the test does not cover the case")
 	}
@@ -655,7 +655,7 @@ func TestPredecessorExitDoesNotPromoteASuccessorThatExitedSince(t *testing.T) {
 		t.Fatal(err)
 	}
 	eventually(t, "the successor serves the mount", func() bool { return servesHandover(successor) })
-	old.stop()
+	old.stop(weedQuickStopTimeout)
 	if !old.handedOver {
 		t.Fatal("the old weed was not judged to have handed the mount over; the test does not cover the case")
 	}
@@ -737,7 +737,7 @@ func TestReplaceTimeoutKeepsSuccessorAndPromotesLate(t *testing.T) {
 		t.Fatal("the successor is not tracked after the timeout")
 	}
 	// The predecessor dies; its entry has a live successor and is not stale.
-	old.stop()
+	old.stop(weedQuickStopTimeout)
 	time.Sleep(200 * time.Millisecond)
 	if now, succ := f.state(f.target); now != old || succ == nil {
 		t.Fatalf("the entry changed after the predecessor exited: process %p, successor %v", now, succ)
@@ -824,7 +824,7 @@ func TestReplaceEntryGoesWhenPredecessorAndSuccessorBothDie(t *testing.T) {
 	if _, err := f.m.replaceOne(); err == nil {
 		t.Fatal("no timeout")
 	}
-	old.stop()
+	old.stop(weedQuickStopTimeout)
 	eventually(t, "the entry is removed", func() bool { p, _ := f.state(f.target); return p == nil })
 }
 
@@ -971,13 +971,13 @@ func TestUnmountUnmountsAMountHandedOverToAPendingSuccessor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { old.stop() })
+	t.Cleanup(func() { old.stop(weedQuickStopTimeout) })
 	eventually(t, "the old weed answers on its handover socket", func() bool { return answersHandover(old.handoverSocket) })
 	successor, err := spawnWeedMount(f.m.weedBinary, "", req.MountArgs, f.target, req.VolumeID, req.LocalSocket, true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { successor.stop() })
+	t.Cleanup(func() { successor.stop(weedQuickStopTimeout) })
 	eventually(t, "the old weed has handed the mount over", func() bool { return isDone(old) })
 	if !old.handedOver {
 		t.Fatal("the old weed exited without handing the mount over")

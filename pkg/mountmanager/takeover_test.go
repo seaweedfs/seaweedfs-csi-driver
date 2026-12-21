@@ -37,7 +37,13 @@ import (
 //   - slowhelp: a weed whose help takes 2 s; it exits with status 0;
 //   - hanghelp: a weed whose help hangs for 2 s after it named the handover
 //     socket; it exits with status 0;
-//   - killhelp: a weed whose help is killed by SIGKILL before it prints.
+//   - killhelp: a weed whose help is killed by SIGKILL before it prints;
+//   - slowterm: on SIGTERM it takes 8 s to exit with status 0, as a weed
+//     mount does that still flushes its uploads;
+//   - ignoreterm: it ignores SIGTERM and runs until it is killed.
+//
+// slowterm and ignoreterm create <localSocket>.ready once their handling of
+// SIGTERM is in place.
 //
 // Run as `mount -h`, it prints the help of weed mount, which names the
 // handover socket in every mode but nohandover.
@@ -131,6 +137,19 @@ func runFakeWeed(mode string) {
 			}()
 		}
 		waitForSignal()
+	case "slowterm":
+		c := make(chan os.Signal, 1)
+		signal.Notify(c, syscall.SIGTERM)
+		markFakeWeedReady(localSocket)
+		<-c
+		time.Sleep(8 * time.Second)
+		os.Exit(0)
+	case "ignoreterm":
+		signal.Ignore(syscall.SIGTERM)
+		markFakeWeedReady(localSocket)
+		for {
+			time.Sleep(time.Second)
+		}
 	case "exitlate":
 		time.Sleep(500 * time.Millisecond)
 		os.Exit(1)
@@ -140,6 +159,15 @@ func runFakeWeed(mode string) {
 		fmt.Fprintln(os.Stderr, "F1204 mount.go:1] takeover refused: the running mount has other options")
 		os.Exit(1)
 	case "exit0":
+	}
+}
+
+// markFakeWeedReady tells a test that the fake weed handles SIGTERM as its
+// mode says.
+func markFakeWeedReady(localSocket string) {
+	if err := os.WriteFile(localSocket+".ready", nil, 0o644); err != nil {
+		fmt.Fprintln(os.Stderr, "ready marker:", err)
+		os.Exit(2)
 	}
 }
 
@@ -208,7 +236,7 @@ func (f *takeoverFixture) unmounts() int {
 func (f *takeoverFixture) stopTracked(t *testing.T) {
 	t.Helper()
 	if entry := f.m.getMount(f.target); entry != nil {
-		entry.process.stop()
+		entry.process.stop(weedQuickStopTimeout)
 	}
 }
 

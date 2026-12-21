@@ -22,6 +22,14 @@ var idleConnTimeout = 90 * time.Second
 // waits a little longer.
 var takeoverRequestTimeout = 6 * time.Minute
 
+// unmountRequestTimeout bounds an unmount request. The mount service stops
+// the weed mount process of the mount, and a successor of it first, and each
+// stop can take weedStopTimeout and the time to collect the process after it
+// was killed.
+func unmountRequestTimeout() time.Duration {
+	return 2 * (weedStopTimeout + weedOutputWaitDelay + 2*time.Second)
+}
+
 // ErrTakeoverUnsupported is returned by Takeover when the mount service
 // predates the request: it answers 404, and an older service would unmount
 // the live target if it were asked to mount it.
@@ -30,8 +38,9 @@ var ErrTakeoverUnsupported = errors.New("the mount service does not support take
 // Client talks to the mount service over a Unix domain socket.
 type Client struct {
 	httpClient *http.Client
-	// takeoverClient shares the transport of httpClient and has the longer
-	// timeout of a takeover.
+	// unmountClient and takeoverClient share the transport of httpClient and
+	// have the longer timeouts of an unmount and a takeover.
+	unmountClient  *http.Client
 	takeoverClient *http.Client
 	baseURL        string
 }
@@ -67,6 +76,10 @@ func NewClient(endpoint string) (*Client, error) {
 	return &Client{
 		httpClient: &http.Client{
 			Timeout:   30 * time.Second,
+			Transport: transport,
+		},
+		unmountClient: &http.Client{
+			Timeout:   unmountRequestTimeout(),
 			Transport: transport,
 		},
 		takeoverClient: &http.Client{
@@ -138,7 +151,7 @@ func (c *Client) List() ([]ListedMount, error) {
 // Unmount unmounts a volume using the mount service.
 func (c *Client) Unmount(req *UnmountRequest) (*UnmountResponse, error) {
 	var resp UnmountResponse
-	if err := c.doPost("/unmount", req, &resp); err != nil {
+	if err := c.post(c.unmountClient, "/unmount", req, &resp); err != nil {
 		return nil, err
 	}
 	return &resp, nil
