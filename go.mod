@@ -4,7 +4,7 @@ go 1.27.4
 
 require (
 	github.com/container-storage-interface/spec v1.11.0
-	github.com/seaweedfs/seaweedfs v0.0.0-20261219005150-efb7421a611b
+	github.com/seaweedfs/seaweedfs v0.0.0-20261221053805-60e76eee9075
 	golang.org/x/net v0.65.0
 	golang.org/x/sys v0.51.0
 	google.golang.org/grpc v1.87.0-dev

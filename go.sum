@@ -120,8 +120,8 @@ github.com/sagikazarmark/locafero v0.11.0 h1:1iurJgmM9G3PA/I+wWYIOw/5SyBtxapeHDc
 github.com/sagikazarmark/locafero v0.11.0/go.mod h1:nVIGvgyzw595SUSUE6tvCp3YYTeHs15MvlmU87WwIik=
 github.com/seaweedfs/goexif v2.0.0+incompatible h1:x8pckiT12QQhifwhDQpeISgDfsqmQ6VR4LFPQ64JRps=
 github.com/seaweedfs/goexif v2.0.0+incompatible/go.mod h1:Oni780Z236sXpIQzk1XoJlTwqrJ02smEin9zQeff7Fk=
-github.com/seaweedfs/seaweedfs v0.0.0-20261219005150-efb7421a611b h1:OS9758whTXE4b6ZuJ1S8/gn8+Nm9ywYGiAYVZBriZqk=
-github.com/seaweedfs/seaweedfs v0.0.0-20261219005150-efb7421a611b/go.mod h1:vCMainQvrGo2okQ8B+E4+1TwfI1AHv1SKNwxxosgv0o=
+github.com/seaweedfs/seaweedfs v0.0.0-20261221053805-60e76eee9075 h1:nTDwtCY5oJXZBgZH1w9lxe5wr4Qhd6q/Y9GJZDdAD6Q=
+github.com/seaweedfs/seaweedfs v0.0.0-20261221053805-60e76eee9075/go.mod h1:/bRmbo0o5IFSGbaB1qVpaFtS/MzKM9e+vNTEwFNeTWg=
 github.com/sourcegraph/conc v0.3.1-0.20240121214520-5f936abd7ae8 h1:+jumHNA0Wrelhe64i8F6HNlS8pkoyMv5sreGx2Ry5Rw=
 github.com/sourcegraph/conc v0.3.1-0.20240121214520-5f936abd7ae8/go.mod h1:3n1Cwaq1E1/1lhQhtRK2ts/ZwZEhjcQeJQ1RuC6Q/8U=
 github.com/spf13/afero v1.15.0 h1:b/YBCLWAJdFWJTN9cLhiXXcD7mzKn9Dm86dNnfyQw1I=
