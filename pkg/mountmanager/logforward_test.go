@@ -217,7 +217,7 @@ func TestStopCoversTheOutputWaitDelayAfterKill(t *testing.T) {
 	for len(outCap.get()) == 0 {
 		time.Sleep(10 * time.Millisecond)
 	}
-	if err := p.stop(); err != nil {
+	if err := p.stop(weedQuickStopTimeout); err != nil {
 		t.Fatalf("stop: %v", err)
 	}
 }

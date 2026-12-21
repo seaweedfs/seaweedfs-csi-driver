@@ -181,7 +181,7 @@ func awaitPredecessor(previous *weedMountProcess, timeout time.Duration) {
 	case <-time.After(timeout):
 	}
 	glog.Warningf("weed mount (pid: %d) has not exited %v after its successor took the mount at %s over; stopping it", previous.cmd.Process.Pid, timeout, previous.target)
-	if err := previous.stop(); err != nil {
+	if err := previous.stop(weedQuickStopTimeout); err != nil {
 		glog.Warningf("stopping weed mount (pid: %d): %v", previous.cmd.Process.Pid, err)
 	}
 }

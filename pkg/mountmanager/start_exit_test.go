@@ -28,7 +28,7 @@ func TestStartFailsAtOnceWhenWeedMountExitsBeforeMounting(t *testing.T) {
 	took := time.Since(start)
 
 	if err == nil {
-		process.stop()
+		process.stop(weedQuickStopTimeout)
 		t.Fatal("start succeeded, want the exit of weed mount")
 	}
 	var exitErr *exec.ExitError

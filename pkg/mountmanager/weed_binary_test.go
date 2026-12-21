@@ -102,7 +102,7 @@ func TestSpawnRunsTheResolvedFileUnderTheConfiguredName(t *testing.T) {
 	}
 	defer func() {
 		p.takingOver.Store(true) // wait() leaves the target alone
-		p.stop()
+		p.stop(weedQuickStopTimeout)
 	}()
 
 	if p.binary != copyA {
@@ -140,7 +140,7 @@ func TestSpawnResolvesABareNameThroughPath(t *testing.T) {
 	}
 	defer func() {
 		p.takingOver.Store(true)
-		p.stop()
+		p.stop(weedQuickStopTimeout)
 	}()
 	if p.binary != copyA || p.cmd.Args[0] != "weedx" {
 		t.Errorf("binary %q, Args[0] %q; want %q and weedx", p.binary, p.cmd.Args[0], copyA)
@@ -166,7 +166,7 @@ func TestSpawnRunsARelativePathFromTheWorkingDirectory(t *testing.T) {
 	}
 	defer func() {
 		p.takingOver.Store(true)
-		p.stop()
+		p.stop(weedQuickStopTimeout)
 	}()
 	ran, errRan := os.Stat(p.binary)
 	want, errWant := os.Stat(copyA)
@@ -203,7 +203,7 @@ func TestListNamesTheWeedBinaries(t *testing.T) {
 	}
 	defer func() {
 		p.takingOver.Store(true)
-		p.stop()
+		p.stop(weedQuickStopTimeout)
 	}()
 	m := &Manager{weedBinary: link, mounts: map[string]*mountEntry{"/a": {volumeID: "v1", process: p}}}
 
