@@ -134,6 +134,9 @@ func (cs *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVol
 	if req.GetVolumeCapabilities() == nil {
 		return nil, status.Error(codes.InvalidArgument, "Volume Capabilities missing in request")
 	}
+	if err := refuseRawBlock(req.GetVolumeCapabilities()...); err != nil {
+		return nil, err
+	}
 
 	capacity := req.GetCapacityRange().GetRequiredBytes()
 	if capacity > 0 {
@@ -372,30 +375,20 @@ func (cs *ControllerServer) ValidateVolumeCapabilities(ctx context.Context, req 
 		return nil, status.Error(codes.NotFound, fmt.Sprintf("Volume with id %s does not exist", volumeId))
 	}
 
-	// We currently only support RWO
-	supportedAccessMode := &csi.VolumeCapability_AccessMode{
-		Mode: csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER,
-	}
-
-	for _, cap := range req.VolumeCapabilities {
-		if cap.GetAccessMode().GetMode() != supportedAccessMode.GetMode() {
-			return &csi.ValidateVolumeCapabilitiesResponse{Message: "Only single node writer is supported"}, nil
-		}
-	}
-
 	volCaps := req.GetVolumeCapabilities()
 	if len(volCaps) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "Volume capabilities not provided")
 	}
-	var confirmed *csi.ValidateVolumeCapabilitiesResponse_Confirmed
-	if isValidVolumeCapabilities(cs.Driver.vcap, volCaps) {
-		confirmed = &csi.ValidateVolumeCapabilitiesResponse_Confirmed{VolumeCapabilities: volCaps}
+	if err := refuseRawBlock(volCaps...); err != nil {
+		return &csi.ValidateVolumeCapabilitiesResponse{Message: status.Convert(err).Message()}, nil
+	}
+	if !isValidVolumeCapabilities(cs.Driver.vcap, volCaps) {
+		return &csi.ValidateVolumeCapabilitiesResponse{Message: "access mode not supported"}, nil
 	}
 
 	return &csi.ValidateVolumeCapabilitiesResponse{
-		Confirmed: confirmed,
+		Confirmed: &csi.ValidateVolumeCapabilitiesResponse_Confirmed{VolumeCapabilities: volCaps},
 	}, nil
-
 }
 
 // ControllerGetCapabilities implements the default GRPC callout.
@@ -625,6 +618,18 @@ func sanitizeVolumeIdS3(volumeId string) string {
 		volumeId = fmt.Sprintf("%s.%s", sanitized, hexhash)
 	}
 	return volumeId
+}
+
+// refuseRawBlock refuses a volume that is asked for as a block device. A volume
+// is a directory on the filer: it would be created, and then its pod could not
+// start.
+func refuseRawBlock(volCaps ...*csi.VolumeCapability) error {
+	for _, c := range volCaps {
+		if c.GetBlock() != nil {
+			return status.Error(codes.InvalidArgument, "raw block volumes are not supported, use volumeMode: Filesystem")
+		}
+	}
+	return nil
 }
 
 func isValidVolumeCapabilities(driverVolumeCaps []*csi.VolumeCapability_AccessMode, volCaps []*csi.VolumeCapability) bool {

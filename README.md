@@ -319,6 +319,8 @@ bytes through the volume context.
 
 # Static and dynamic provisioning
 
+A volume is a folder on the filer, so only `volumeMode: Filesystem` is supported: a claim with `volumeMode: Block` is refused.
+
 By default, driver will create separate folder (`/buckets/<volume-id>`) and will use separate collection (`volume-id`)
 for each request. Sometimes we need to use exact collection name or change replication options.
 It can be done via creating separate storage class with options:
