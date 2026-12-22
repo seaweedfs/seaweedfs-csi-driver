@@ -280,7 +280,7 @@ DaemonSet, as described above.
 ```
 $ kubectl apply -f deploy/kubernetes/sample-seaweedfs-pvc.yaml
 ```
-2. Verify if the persistant volume claim exists and wait until its the STATUS is `Bound`
+2. Verify if the persistent volume claim exists and wait until its the STATUS is `Bound`
 ```
 $ kubectl get pvc
 ```
