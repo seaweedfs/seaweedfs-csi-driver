@@ -997,7 +997,6 @@ func (ns *NodeServer) NodeExpandVolume(ctx context.Context, req *csi.NodeExpandV
 		return nil, status.Error(codes.InvalidArgument, "Volume path missing in request")
 	}
 
-	// TODO Check if volume exists
 	// TODO Check if node exists
 
 	volumeMutex := ns.getVolumeMutex(volumeID)
@@ -1008,6 +1007,17 @@ func (ns *NodeServer) NodeExpandVolume(ctx context.Context, req *csi.NodeExpandV
 		if err := volume.(*Volume).Quota(requiredBytes); err != nil {
 			return nil, err
 		}
+		return &csi.NodeExpandVolumeResponse{}, nil
+	}
+
+	// A restarted node plugin may not track the volume, but its weed mount
+	// still listens on the volume's local socket.
+	localSocket := GetLocalSocket(ns.Driver.volumeSocketDir, volumeID)
+	if _, err := os.Stat(localSocket); os.IsNotExist(err) {
+		return nil, status.Errorf(codes.NotFound, "volume %s has no mount on this node", volumeID)
+	}
+	if err := setQuota(localSocket, requiredBytes); err != nil {
+		return nil, status.Errorf(codes.Internal, "setting the quota of volume %s: %v", volumeID, err)
 	}
 
 	return &csi.NodeExpandVolumeResponse{}, nil

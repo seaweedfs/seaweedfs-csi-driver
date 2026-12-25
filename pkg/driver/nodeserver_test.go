@@ -6,6 +6,7 @@ package driver
 import (
 	"context"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +14,10 @@ import (
 	"time"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
+	"github.com/seaweedfs/seaweedfs/weed/pb/mount_pb"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"k8s.io/mount-utils"
 )
 
@@ -275,5 +280,53 @@ func TestNodeStageVolumeHoldsOffOrphanSweep(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("NodeStageVolume: %v", err)
+	}
+}
+
+// A restarted node plugin tracks no volume, while their weed mounts and local
+// sockets are still there.
+func TestNodeExpandVolumeUntracked(t *testing.T) {
+	ns := newTestNodeServer(t, &fakeMounter{})
+	// t.TempDir is too long for a unix socket.
+	dir, err := os.MkdirTemp("", "ex")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	ns.Driver.volumeSocketDir = dir
+
+	listener, err := net.Listen("unix", GetLocalSocket(dir, stagedVolumeID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	recorder := &quotaRecorder{capacities: make(chan int64, 1)}
+	server := grpc.NewServer()
+	mount_pb.RegisterSeaweedMountServer(server, recorder)
+	go server.Serve(listener)
+	t.Cleanup(server.Stop)
+
+	expand := func(volumeID string) error {
+		_, err := ns.NodeExpandVolume(context.Background(), &csi.NodeExpandVolumeRequest{
+			VolumeId:      volumeID,
+			VolumePath:    "/target",
+			CapacityRange: &csi.CapacityRange{RequiredBytes: 5 << 30},
+		})
+		return err
+	}
+
+	if err := expand(stagedVolumeID); err != nil {
+		t.Fatalf("expand: %v", err)
+	}
+	select {
+	case got := <-recorder.capacities:
+		if got != 5<<30 {
+			t.Errorf("the mount was told capacity %d, want %d", got, int64(5<<30))
+		}
+	default:
+		t.Error("the mount was not told the new capacity")
+	}
+
+	if err := expand("/buckets/not-on-this-node"); status.Code(err) != codes.NotFound {
+		t.Errorf("expand of a volume without a mount: %v, want NotFound", err)
 	}
 }
