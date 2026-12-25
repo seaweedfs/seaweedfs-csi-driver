@@ -337,7 +337,11 @@ func (ns *NodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublis
 	readOnly := req.GetReadonly()
 	if !readOnly && slices.Contains(req.GetVolumeCapability().GetMount().GetMountFlags(), "ro") {
 		// A pod keeps the writable mount of a driver that did not read the flags.
-		readOnly = !isMountedWritableFn(targetPath)
+		writable, err := isMountedWritableFn(targetPath)
+		if err != nil {
+			return nil, status.Error(codes.Internal, err.Error())
+		}
+		readOnly = !writable
 	}
 	vol := volume.(*Volume)
 	if _, own := vol.podMounts.Load(targetPath); vol.stagingLost && !own {

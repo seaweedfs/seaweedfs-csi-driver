@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"k8s.io/mount-utils"
 )
 
@@ -297,7 +299,7 @@ func TestNodePublishVolumeReadOnlyMountOption(t *testing.T) {
 			ns := newTestNodeServer(t, &fakeMounter{})
 			original := isMountedWritableFn
 			t.Cleanup(func() { isMountedWritableFn = original })
-			isMountedWritableFn = func(string) bool { return tc.mounted }
+			isMountedWritableFn = func(string) (bool, error) { return tc.mounted, nil }
 			var bound []bool
 			ns.bindMountFn = func(source, target string, readOnly bool) error {
 				bound = append(bound, readOnly)
@@ -350,8 +352,35 @@ func TestIsMountedWritable(t *testing.T) {
 		{Path: "/target/covered", Opts: []string{"ro"}},
 	})
 	for path, want := range map[string]bool{"/target/rw": true, "/target/ro": false, "/target/covered": false, "/target/none": false} {
-		if got := isMountedWritable(path); got != want {
-			t.Errorf("%s: %v, want %v", path, got, want)
+		if got, err := isMountedWritable(path); got != want || err != nil {
+			t.Errorf("%s: %v, %v, want %v", path, got, err, want)
 		}
+	}
+}
+
+// Without the mount table the mode of the target is unknown, and nothing may be
+// recorded about it.
+func TestNodePublishVolumeUnknownMode(t *testing.T) {
+	ns := newTestNodeServer(t, &fakeMounter{})
+	original := isMountedWritableFn
+	t.Cleanup(func() { isMountedWritableFn = original })
+	isMountedWritableFn = func(string) (bool, error) { return false, errors.New("no mount table") }
+	dir := t.TempDir()
+	vol := &Volume{VolumeId: stagedVolumeID, StagedPath: filepath.Join(dir, "stage"), mountEndpoint: ns.Driver.mountEndpoint}
+	ns.volumes.Store(stagedVolumeID, vol)
+	_, err := ns.NodePublishVolume(context.Background(), &csi.NodePublishVolumeRequest{
+		VolumeId:          stagedVolumeID,
+		StagingTargetPath: filepath.Join(dir, "stage"),
+		TargetPath:        filepath.Join(dir, "target"),
+		VolumeCapability: &csi.VolumeCapability{
+			AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{MountFlags: []string{"ro"}}},
+			AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER},
+		},
+	})
+	if status.Code(err) != codes.Internal {
+		t.Errorf("publish: %v, want Internal", err)
+	}
+	if recorded, ok := vol.publishPaths.Load(filepath.Join(dir, "target")); ok {
+		t.Errorf("recorded with readOnly %v", recorded)
 	}
 }

@@ -24,19 +24,18 @@ var isMountedWritableFn = isMountedWritable
 
 // isMountedWritable reports whether path is a mount point and not a read-only
 // one. It reads the mount table, which a dead FUSE mount cannot block.
-func isMountedWritable(path string) bool {
+func isMountedWritable(path string) (bool, error) {
 	mounts, err := mountutil.List()
 	if err != nil {
-		glog.Warningf("listing mounts to check %s: %v", path, err)
-		return false
+		return false, fmt.Errorf("listing mounts: %w", err)
 	}
 	// the last mount on a path is the one in use
 	for _, m := range slices.Backward(mounts) {
 		if m.Path == path {
-			return !slices.Contains(m.Opts, "ro")
+			return !slices.Contains(m.Opts, "ro"), nil
 		}
 	}
-	return false
+	return false, nil
 }
 
 // statfsProbeTimeout bounds every statfs probe. statfs on a hung FUSE
