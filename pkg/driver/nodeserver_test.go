@@ -350,8 +350,9 @@ func TestIsMountedWritable(t *testing.T) {
 		{Path: "/target/ro", Opts: []string{"ro", "relatime"}},
 		{Path: "/target/covered", Opts: []string{"rw"}},
 		{Path: "/target/covered", Opts: []string{"ro"}},
+		{Path: `/target/a\040b`, Opts: []string{"rw"}},
 	})
-	for path, want := range map[string]bool{"/target/rw": true, "/target/ro": false, "/target/covered": false, "/target/none": false} {
+	for path, want := range map[string]bool{"/target/rw": true, "/target/ro": false, "/target/covered": false, "/target/a b": true, "/target/none": false} {
 		if got, err := isMountedWritable(path); got != want || err != nil {
 			t.Errorf("%s: %v, %v, want %v", path, got, err, want)
 		}
@@ -394,14 +395,24 @@ func (m remountFails) Mount(source, target, fstype string, _ []string) error {
 
 // A retry must not find the writable half of a read-only bind.
 func TestReadOnlyBindIsRolledBack(t *testing.T) {
-	original := mountutil
-	t.Cleanup(func() { mountutil = original })
-	fake := mount.NewFakeMounter(nil)
-	mountutil = remountFails{fake}
-	if err := defaultBindMount("/stage", t.TempDir(), true); err == nil || !strings.Contains(err.Error(), "remount failed") {
-		t.Errorf("bind: %v, want the error of the remount", err)
-	}
-	if mounts, _ := fake.List(); len(mounts) != 0 {
-		t.Errorf("left mounted: %v", mounts)
+	original, originalLazy := mountutil, lazyUnmount
+	t.Cleanup(func() { mountutil, lazyUnmount = original, originalLazy })
+	for _, busy := range []bool{false, true} {
+		fake := mount.NewFakeMounter(nil)
+		mountutil = remountFails{fake}
+		target := t.TempDir()
+		lazyUnmount = func(path string) error {
+			fake.UnmountFunc = nil
+			return fake.Unmount(path)
+		}
+		if busy {
+			fake.UnmountFunc = func(string) error { return errors.New("target is busy") }
+		}
+		if err := defaultBindMount("/stage", target, true); err == nil || !strings.Contains(err.Error(), "remount failed") {
+			t.Errorf("busy %v: bind: %v, want the error of the remount", busy, err)
+		}
+		if mounts, _ := fake.List(); len(mounts) != 0 {
+			t.Errorf("busy %v: left mounted: %v", busy, mounts)
+		}
 	}
 }

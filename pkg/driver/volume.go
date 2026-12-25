@@ -151,7 +151,9 @@ func defaultBindMount(source, target string, readOnly bool) error {
 	// The bind is made before it is made read-only. If that failed, the writable
 	// mount must not stay for a retry to find.
 	if isMnt, checkErr := mountutil.IsMountPoint(target); checkErr != nil || isMnt {
-		err = errors.Join(err, mountutil.Unmount(target))
+		if unmountErr := mountutil.Unmount(target); unmountErr != nil {
+			err = errors.Join(err, unmountErr, lazyUnmount(target))
+		}
 	}
 	return err
 }
