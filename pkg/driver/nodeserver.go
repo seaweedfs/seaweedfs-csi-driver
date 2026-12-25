@@ -6,6 +6,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -331,15 +332,25 @@ func (ns *NodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublis
 	}
 
 	// When pod uses a volume in read-only mode, k8s will automatically
-	// mount the volume as a read-only file system.
+	// mount the volume as a read-only file system. The mountOptions of the
+	// PersistentVolume arrive as mount flags.
+	readOnly := req.GetReadonly()
+	if !readOnly && slices.Contains(req.GetVolumeCapability().GetMount().GetMountFlags(), "ro") {
+		// A pod keeps the writable mount of a driver that did not read the flags.
+		writable, err := isMountedWritableFn(targetPath)
+		if err != nil {
+			return nil, status.Error(codes.Internal, err.Error())
+		}
+		readOnly = !writable
+	}
 	vol := volume.(*Volume)
 	if _, own := vol.podMounts.Load(targetPath); vol.stagingLost && !own {
 		return nil, status.Errorf(codes.Unavailable, "volume %s is not staged at %s until recovery mounts it again", volumeID, stagingTargetPath)
 	}
-	if recorded, ok := vol.publishPaths.Load(targetPath); ok && recorded.(bool) != req.GetReadonly() {
+	if recorded, ok := vol.publishPaths.Load(targetPath); ok && recorded.(bool) != readOnly && recorded.(bool) != req.GetReadonly() {
 		return nil, status.Errorf(codes.AlreadyExists, "volume %s is published at %s with readonly=%v", volumeID, targetPath, recorded)
 	}
-	source, err := ns.publish(vol, stagingTargetPath, targetPath, req.GetReadonly())
+	source, err := ns.publish(vol, stagingTargetPath, targetPath, readOnly)
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
@@ -347,10 +358,10 @@ func (ns *NodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublis
 	// mount it recorded. They get this mount now: the monitor would not, as
 	// the path is healthy again.
 	if device, pending := vol.deadMountDevices.Load(targetPath); pending {
-		replaceDeadContainerMounts(targetPath, source, device.(string), req.GetReadonly())
+		replaceDeadContainerMounts(targetPath, source, device.(string), readOnly)
 		vol.deadMountDevices.Delete(targetPath)
 	}
-	vol.AddPublishPath(targetPath, req.GetReadonly())
+	vol.AddPublishPath(targetPath, readOnly)
 	if err := ns.saveMountState(vol); err != nil {
 		return nil, status.Errorf(codes.Internal, "saving mount state: %v", err)
 	}

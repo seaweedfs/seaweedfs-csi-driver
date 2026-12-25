@@ -31,6 +31,18 @@ rules:
   - apiGroups: [ "" ]
     resources: [ "pods" ]
     verbs: [ "get", "list", "watch" ]
+{{- if not .Values.csiAttacher.enabled }}
+  # The attacher role grants these when the attacher is enabled: patch for the
+  # resizer, and nodes for the provisioner when it uses topology.
+  - apiGroups: [""]
+    resources: ["persistentvolumes"]
+    verbs: ["patch"]
+{{- if .Values.topologyKeys }}
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get", "list", "watch"]
+{{- end }}
+{{- end }}
 ---
 kind: ClusterRoleBinding
 apiVersion: rbac.authorization.k8s.io/v1

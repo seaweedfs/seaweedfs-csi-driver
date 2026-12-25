@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -358,5 +359,141 @@ func TestNodeExpandVolumeUntracked(t *testing.T) {
 	}
 	if err := expand("stale"); status.Code(err) != codes.Internal {
 		t.Errorf("expand of a volume whose mount does not answer: %v, want Internal", err)
+	}
+}
+
+func TestNodePublishVolumeReadOnlyMountOption(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		flags []string
+		// left writable by a driver that did not read mount flags
+		recorded, mounted bool
+		want              bool
+	}{
+		{"no mount options", nil, false, false, false},
+		{"ro", []string{"noatime", "ro"}, false, false, true},
+		{"ro, published before", []string{"ro"}, true, true, false},
+		{"ro, published before, not recorded", []string{"ro"}, false, true, false},
+		{"ro, published before, mount gone", []string{"ro"}, true, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ns := newTestNodeServer(t, &fakeMounter{})
+			original := isMountedWritableFn
+			t.Cleanup(func() { isMountedWritableFn = original })
+			isMountedWritableFn = func(string) (bool, error) { return tc.mounted, nil }
+			var bound []bool
+			ns.bindMountFn = func(source, target string, readOnly bool) error {
+				bound = append(bound, readOnly)
+				return nil
+			}
+			dir := t.TempDir()
+			vol := &Volume{
+				VolumeId:      stagedVolumeID,
+				StagedPath:    filepath.Join(dir, "stage"),
+				mountEndpoint: ns.Driver.mountEndpoint,
+				bindMountFn:   ns.bindMountFn,
+			}
+			if tc.recorded {
+				vol.AddPublishPath(filepath.Join(dir, "target"), false)
+			}
+			ns.volumes.Store(stagedVolumeID, vol)
+			req := &csi.NodePublishVolumeRequest{
+				VolumeId:          stagedVolumeID,
+				StagingTargetPath: filepath.Join(dir, "stage"),
+				TargetPath:        filepath.Join(dir, "target"),
+				VolumeCapability: &csi.VolumeCapability{
+					AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{MountFlags: tc.flags}},
+					AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER},
+				},
+			}
+			// A repeated publish must agree with the first one.
+			for range 2 {
+				if _, err := ns.NodePublishVolume(context.Background(), req); err != nil {
+					t.Fatalf("publish: %v", err)
+				}
+			}
+			if len(bound) == 0 || slices.Contains(bound, !tc.want) {
+				t.Errorf("bound with readOnly %v, want %v each time", bound, tc.want)
+			}
+			volume, _ := ns.volumes.Load(stagedVolumeID)
+			if recorded, _ := volume.(*Volume).publishPaths.Load(req.TargetPath); recorded != tc.want {
+				t.Errorf("recorded with readOnly %v, want %v", recorded, tc.want)
+			}
+		})
+	}
+}
+
+func TestIsMountedWritable(t *testing.T) {
+	original := mountutil
+	t.Cleanup(func() { mountutil = original })
+	mountutil = mount.NewFakeMounter([]mount.MountPoint{
+		{Path: "/target/rw", Opts: []string{"rw", "relatime"}},
+		{Path: "/target/ro", Opts: []string{"ro", "relatime"}},
+		{Path: "/target/covered", Opts: []string{"rw"}},
+		{Path: "/target/covered", Opts: []string{"ro"}},
+		{Path: `/target/a\040b`, Opts: []string{"rw"}},
+	})
+	for path, want := range map[string]bool{"/target/rw": true, "/target/ro": false, "/target/covered": false, "/target/a b": true, "/target/none": false} {
+		if got, err := isMountedWritable(path); got != want || err != nil {
+			t.Errorf("%s: %v, %v, want %v", path, got, err, want)
+		}
+	}
+}
+
+// Without the mount table the mode of the target is unknown, and nothing may be
+// recorded about it.
+func TestNodePublishVolumeUnknownMode(t *testing.T) {
+	ns := newTestNodeServer(t, &fakeMounter{})
+	original := isMountedWritableFn
+	t.Cleanup(func() { isMountedWritableFn = original })
+	isMountedWritableFn = func(string) (bool, error) { return false, errors.New("no mount table") }
+	dir := t.TempDir()
+	vol := &Volume{VolumeId: stagedVolumeID, StagedPath: filepath.Join(dir, "stage"), mountEndpoint: ns.Driver.mountEndpoint}
+	ns.volumes.Store(stagedVolumeID, vol)
+	_, err := ns.NodePublishVolume(context.Background(), &csi.NodePublishVolumeRequest{
+		VolumeId:          stagedVolumeID,
+		StagingTargetPath: filepath.Join(dir, "stage"),
+		TargetPath:        filepath.Join(dir, "target"),
+		VolumeCapability: &csi.VolumeCapability{
+			AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{MountFlags: []string{"ro"}}},
+			AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER},
+		},
+	})
+	if status.Code(err) != codes.Internal {
+		t.Errorf("publish: %v, want Internal", err)
+	}
+	if recorded, ok := vol.publishPaths.Load(filepath.Join(dir, "target")); ok {
+		t.Errorf("recorded with readOnly %v", recorded)
+	}
+}
+
+// remountFails is a mounter whose binds cannot be made read-only.
+type remountFails struct{ *mount.FakeMounter }
+
+func (m remountFails) Mount(source, target, fstype string, _ []string) error {
+	return errors.Join(m.FakeMounter.Mount(source, target, fstype, []string{"bind"}), errors.New("remount failed"))
+}
+
+// A retry must not find the writable half of a read-only bind.
+func TestReadOnlyBindIsRolledBack(t *testing.T) {
+	original, originalLazy := mountutil, lazyUnmount
+	t.Cleanup(func() { mountutil, lazyUnmount = original, originalLazy })
+	for _, busy := range []bool{false, true} {
+		fake := mount.NewFakeMounter(nil)
+		mountutil = remountFails{fake}
+		target := t.TempDir()
+		lazyUnmount = func(path string) error {
+			fake.UnmountFunc = nil
+			return fake.Unmount(path)
+		}
+		if busy {
+			fake.UnmountFunc = func(string) error { return errors.New("target is busy") }
+		}
+		if err := defaultBindMount("/stage", target, true); err == nil || !strings.Contains(err.Error(), "remount failed") {
+			t.Errorf("busy %v: bind: %v, want the error of the remount", busy, err)
+		}
+		if mounts, _ := fake.List(); len(mounts) != 0 {
+			t.Errorf("busy %v: left mounted: %v", busy, mounts)
+		}
 	}
 }
