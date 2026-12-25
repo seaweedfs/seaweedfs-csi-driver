@@ -349,6 +349,33 @@ func TestNodeExpandVolumeUntracked(t *testing.T) {
 		t.Error("the pod's mount was not told the new capacity")
 	}
 
+	// a staging mount and a pod's own mount are both told
+	bothRecorders := make(map[string]*quotaRecorder)
+	for _, name := range []string{"both", podMountName("both", "/target")} {
+		listener, err := net.Listen("unix", GetLocalSocket(dir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		bothRecorders[name] = &quotaRecorder{capacities: make(chan int64, 1)}
+		server := grpc.NewServer()
+		mount_pb.RegisterSeaweedMountServer(server, bothRecorders[name])
+		go server.Serve(listener)
+		t.Cleanup(server.Stop)
+	}
+	if err := expand("both"); err != nil {
+		t.Fatalf("expand of a volume with a staging and a pod's mount: %v", err)
+	}
+	for name, recorder := range bothRecorders {
+		select {
+		case got := <-recorder.capacities:
+			if got != 5<<30 {
+				t.Errorf("mount %q was told capacity %d, want %d", name, got, int64(5<<30))
+			}
+		default:
+			t.Errorf("mount %q was not told the new capacity", name)
+		}
+	}
+
 	if err := expand("/buckets/not-on-this-node"); status.Code(err) != codes.NotFound {
 		t.Errorf("expand of a volume without a mount: %v, want NotFound", err)
 	}
