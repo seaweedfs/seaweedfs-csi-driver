@@ -360,6 +360,30 @@ func TestNodeExpandVolumeUntracked(t *testing.T) {
 	if err := expand("stale"); status.Code(err) != codes.Internal {
 		t.Errorf("expand of a volume whose mount does not answer: %v, want Internal", err)
 	}
+
+	// a staging mount that is gone does not keep the pod's own mount small
+	if err := os.WriteFile(GetLocalSocket(dir, "stale-staging"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	podListener, err = net.Listen("unix", GetLocalSocket(dir, podMountName("stale-staging", "/target")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	podServer = grpc.NewServer()
+	mount_pb.RegisterSeaweedMountServer(podServer, podRecorder)
+	go podServer.Serve(podListener)
+	t.Cleanup(podServer.Stop)
+	if err := expand("stale-staging"); status.Code(err) != codes.Internal {
+		t.Errorf("expand of a volume whose staging mount does not answer: %v, want Internal", err)
+	}
+	select {
+	case got := <-podRecorder.capacities:
+		if got != 5<<30 {
+			t.Errorf("the pod's mount was told capacity %d, want %d", got, int64(5<<30))
+		}
+	default:
+		t.Error("the pod's mount was not told the new capacity while the staging mount does not answer")
+	}
 }
 
 func TestNodePublishVolumeReadOnlyMountOption(t *testing.T) {

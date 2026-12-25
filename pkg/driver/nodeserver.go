@@ -2,6 +2,7 @@ package driver
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -1025,18 +1026,20 @@ func (ns *NodeServer) NodeExpandVolume(ctx context.Context, req *csi.NodeExpandV
 	// still listen on their local sockets: the staging one, and one of the
 	// pod at volumePath if it has a mount of its own.
 	found := false
+	var err error
 	for _, name := range []string{volumeID, podMountName(volumeID, volumePath)} {
 		localSocket := GetLocalSocket(ns.Driver.volumeSocketDir, name)
-		if _, err := os.Stat(localSocket); os.IsNotExist(err) {
+		if _, statErr := os.Stat(localSocket); os.IsNotExist(statErr) {
 			continue
 		}
 		found = true
-		if err := setQuota(localSocket, requiredBytes); err != nil {
-			return nil, status.Errorf(codes.Internal, "setting the quota of volume %s: %v", volumeID, err)
-		}
+		err = errors.Join(err, setQuota(localSocket, requiredBytes))
 	}
 	if !found {
 		return nil, status.Errorf(codes.NotFound, "volume %s has no mount on this node", volumeID)
+	}
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "setting the quota of volume %s: %v", volumeID, err)
 	}
 
 	return &csi.NodeExpandVolumeResponse{}, nil
