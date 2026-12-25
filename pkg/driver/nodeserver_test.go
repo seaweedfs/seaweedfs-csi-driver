@@ -326,6 +326,28 @@ func TestNodeExpandVolumeUntracked(t *testing.T) {
 		t.Error("the mount was not told the new capacity")
 	}
 
+	// a pod with a weed mount of its own, and no staging mount
+	podListener, err := net.Listen("unix", GetLocalSocket(dir, podMountName("pod-only", "/target")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	podRecorder := &quotaRecorder{capacities: make(chan int64, 1)}
+	podServer := grpc.NewServer()
+	mount_pb.RegisterSeaweedMountServer(podServer, podRecorder)
+	go podServer.Serve(podListener)
+	t.Cleanup(podServer.Stop)
+	if err := expand("pod-only"); err != nil {
+		t.Fatalf("expand of a volume with only a pod's mount: %v", err)
+	}
+	select {
+	case got := <-podRecorder.capacities:
+		if got != 5<<30 {
+			t.Errorf("the pod's mount was told capacity %d, want %d", got, int64(5<<30))
+		}
+	default:
+		t.Error("the pod's mount was not told the new capacity")
+	}
+
 	if err := expand("/buckets/not-on-this-node"); status.Code(err) != codes.NotFound {
 		t.Errorf("expand of a volume without a mount: %v, want NotFound", err)
 	}

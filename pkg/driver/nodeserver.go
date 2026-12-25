@@ -1010,14 +1010,22 @@ func (ns *NodeServer) NodeExpandVolume(ctx context.Context, req *csi.NodeExpandV
 		return &csi.NodeExpandVolumeResponse{}, nil
 	}
 
-	// A restarted node plugin may not track the volume, but its weed mount
-	// still listens on the volume's local socket.
-	localSocket := GetLocalSocket(ns.Driver.volumeSocketDir, volumeID)
-	if _, err := os.Stat(localSocket); os.IsNotExist(err) {
-		return nil, status.Errorf(codes.NotFound, "volume %s has no mount on this node", volumeID)
+	// A restarted node plugin may not track the volume, but its weed mounts
+	// still listen on their local sockets: the staging one, and one of the
+	// pod at volumePath if it has a mount of its own.
+	found := false
+	for _, name := range []string{volumeID, podMountName(volumeID, volumePath)} {
+		localSocket := GetLocalSocket(ns.Driver.volumeSocketDir, name)
+		if _, err := os.Stat(localSocket); os.IsNotExist(err) {
+			continue
+		}
+		found = true
+		if err := setQuota(localSocket, requiredBytes); err != nil {
+			return nil, status.Errorf(codes.Internal, "setting the quota of volume %s: %v", volumeID, err)
+		}
 	}
-	if err := setQuota(localSocket, requiredBytes); err != nil {
-		return nil, status.Errorf(codes.Internal, "setting the quota of volume %s: %v", volumeID, err)
+	if !found {
+		return nil, status.Errorf(codes.NotFound, "volume %s has no mount on this node", volumeID)
 	}
 
 	return &csi.NodeExpandVolumeResponse{}, nil
