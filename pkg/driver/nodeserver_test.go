@@ -384,3 +384,24 @@ func TestNodePublishVolumeUnknownMode(t *testing.T) {
 		t.Errorf("recorded with readOnly %v", recorded)
 	}
 }
+
+// remountFails is a mounter whose binds cannot be made read-only.
+type remountFails struct{ *mount.FakeMounter }
+
+func (m remountFails) Mount(source, target, fstype string, _ []string) error {
+	return errors.Join(m.FakeMounter.Mount(source, target, fstype, []string{"bind"}), errors.New("remount failed"))
+}
+
+// A retry must not find the writable half of a read-only bind.
+func TestReadOnlyBindIsRolledBack(t *testing.T) {
+	original := mountutil
+	t.Cleanup(func() { mountutil = original })
+	fake := mount.NewFakeMounter(nil)
+	mountutil = remountFails{fake}
+	if err := defaultBindMount("/stage", t.TempDir(), true); err == nil || !strings.Contains(err.Error(), "remount failed") {
+		t.Errorf("bind: %v, want the error of the remount", err)
+	}
+	if mounts, _ := fake.List(); len(mounts) != 0 {
+		t.Errorf("left mounted: %v", mounts)
+	}
+}
