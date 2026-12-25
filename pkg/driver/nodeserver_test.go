@@ -329,4 +329,12 @@ func TestNodeExpandVolumeUntracked(t *testing.T) {
 	if err := expand("/buckets/not-on-this-node"); status.Code(err) != codes.NotFound {
 		t.Errorf("expand of a volume without a mount: %v, want NotFound", err)
 	}
+
+	// left behind by a mount that is gone
+	if err := os.WriteFile(GetLocalSocket(dir, "stale"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := expand("stale"); status.Code(err) != codes.Internal {
+		t.Errorf("expand of a volume whose mount does not answer: %v, want Internal", err)
+	}
 }
