@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -322,8 +323,12 @@ func TestNodePublishVolumeReadOnlyMountOption(t *testing.T) {
 					t.Fatalf("publish: %v", err)
 				}
 			}
-			if len(bound) == 0 || bound[0] != tc.want {
-				t.Errorf("bound with readOnly %v, want %v", bound, tc.want)
+			if len(bound) == 0 || slices.Contains(bound, !tc.want) {
+				t.Errorf("bound with readOnly %v, want %v each time", bound, tc.want)
+			}
+			volume, _ := ns.volumes.Load(stagedVolumeID)
+			if recorded, _ := volume.(*Volume).publishPaths.Load(req.TargetPath); recorded != tc.want {
+				t.Errorf("recorded with readOnly %v, want %v", recorded, tc.want)
 			}
 		})
 	}
