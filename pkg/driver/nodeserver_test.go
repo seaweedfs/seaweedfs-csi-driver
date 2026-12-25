@@ -277,3 +277,54 @@ func TestNodeStageVolumeHoldsOffOrphanSweep(t *testing.T) {
 		t.Fatalf("NodeStageVolume: %v", err)
 	}
 }
+
+func TestNodePublishVolumeReadOnlyMountOption(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		flags     []string
+		published bool // writable, by a driver that did not read mount flags
+		want      bool
+	}{
+		{"no mount options", nil, false, false},
+		{"ro", []string{"noatime", "ro"}, false, true},
+		{"ro, published before", []string{"ro"}, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ns := newTestNodeServer(t, &fakeMounter{})
+			var bound []bool
+			ns.bindMountFn = func(source, target string, readOnly bool) error {
+				bound = append(bound, readOnly)
+				return nil
+			}
+			dir := t.TempDir()
+			vol := &Volume{
+				VolumeId:      stagedVolumeID,
+				StagedPath:    filepath.Join(dir, "stage"),
+				mountEndpoint: ns.Driver.mountEndpoint,
+				bindMountFn:   ns.bindMountFn,
+			}
+			if tc.published {
+				vol.AddPublishPath(filepath.Join(dir, "target"), false)
+			}
+			ns.volumes.Store(stagedVolumeID, vol)
+			req := &csi.NodePublishVolumeRequest{
+				VolumeId:          stagedVolumeID,
+				StagingTargetPath: filepath.Join(dir, "stage"),
+				TargetPath:        filepath.Join(dir, "target"),
+				VolumeCapability: &csi.VolumeCapability{
+					AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{MountFlags: tc.flags}},
+					AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER},
+				},
+			}
+			// A repeated publish must agree with the first one.
+			for range 2 {
+				if _, err := ns.NodePublishVolume(context.Background(), req); err != nil {
+					t.Fatalf("publish: %v", err)
+				}
+			}
+			if len(bound) == 0 || bound[0] != tc.want {
+				t.Errorf("bound with readOnly %v, want %v", bound, tc.want)
+			}
+		})
+	}
+}
