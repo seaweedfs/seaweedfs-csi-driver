@@ -144,7 +144,18 @@ func defaultBindMount(source, target string, readOnly bool) error {
 	if readOnly {
 		mountOptions = append(mountOptions, "ro")
 	}
-	return mountutil.Mount(source, target, "", mountOptions)
+	err := mountutil.Mount(source, target, "", mountOptions)
+	if err == nil || !readOnly {
+		return err
+	}
+	// The bind is made before it is made read-only. If that failed, the writable
+	// mount must not stay for a retry to find.
+	if isMnt, checkErr := mountutil.IsMountPoint(target); checkErr != nil || isMnt {
+		if unmountErr := mountutil.Unmount(target); unmountErr != nil {
+			err = errors.Join(err, unmountErr, lazyUnmount(target))
+		}
+	}
+	return err
 }
 
 // Quota applies the capacity to every mount of the volume on the node.
