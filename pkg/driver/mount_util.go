@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"sync"
 	"time"
 
@@ -17,6 +18,26 @@ var mountutil = mount.New("")
 var lazyUnmount = mountmanager.LazyUnmount
 
 var isLikelyNotMountPointFn = mountutil.IsLikelyNotMountPoint
+
+// isMountedWritableFn is isMountedWritable, except in tests.
+var isMountedWritableFn = isMountedWritable
+
+// isMountedWritable reports whether path is a mount point and not a read-only
+// one. It reads the mount table, which a dead FUSE mount cannot block.
+func isMountedWritable(path string) bool {
+	mounts, err := mountutil.List()
+	if err != nil {
+		glog.Warningf("listing mounts to check %s: %v", path, err)
+		return false
+	}
+	// the last mount on a path is the one in use
+	for _, m := range slices.Backward(mounts) {
+		if m.Path == path {
+			return !slices.Contains(m.Opts, "ro")
+		}
+	}
+	return false
+}
 
 // statfsProbeTimeout bounds every statfs probe. statfs on a hung FUSE
 // daemon can block in the kernel indefinitely, so no caller — a CSI

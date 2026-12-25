@@ -281,17 +281,23 @@ func TestNodeStageVolumeHoldsOffOrphanSweep(t *testing.T) {
 
 func TestNodePublishVolumeReadOnlyMountOption(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		flags     []string
-		published bool // writable, by a driver that did not read mount flags
-		want      bool
+		name  string
+		flags []string
+		// left writable by a driver that did not read mount flags
+		recorded, mounted bool
+		want              bool
 	}{
-		{"no mount options", nil, false, false},
-		{"ro", []string{"noatime", "ro"}, false, true},
-		{"ro, published before", []string{"ro"}, true, false},
+		{"no mount options", nil, false, false, false},
+		{"ro", []string{"noatime", "ro"}, false, false, true},
+		{"ro, published before", []string{"ro"}, true, true, false},
+		{"ro, published before, not recorded", []string{"ro"}, false, true, false},
+		{"ro, published before, mount gone", []string{"ro"}, true, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ns := newTestNodeServer(t, &fakeMounter{})
+			original := isMountedWritableFn
+			t.Cleanup(func() { isMountedWritableFn = original })
+			isMountedWritableFn = func(string) bool { return tc.mounted }
 			var bound []bool
 			ns.bindMountFn = func(source, target string, readOnly bool) error {
 				bound = append(bound, readOnly)
@@ -304,7 +310,7 @@ func TestNodePublishVolumeReadOnlyMountOption(t *testing.T) {
 				mountEndpoint: ns.Driver.mountEndpoint,
 				bindMountFn:   ns.bindMountFn,
 			}
-			if tc.published {
+			if tc.recorded {
 				vol.AddPublishPath(filepath.Join(dir, "target"), false)
 			}
 			ns.volumes.Store(stagedVolumeID, vol)
@@ -331,5 +337,21 @@ func TestNodePublishVolumeReadOnlyMountOption(t *testing.T) {
 				t.Errorf("recorded with readOnly %v, want %v", recorded, tc.want)
 			}
 		})
+	}
+}
+
+func TestIsMountedWritable(t *testing.T) {
+	original := mountutil
+	t.Cleanup(func() { mountutil = original })
+	mountutil = mount.NewFakeMounter([]mount.MountPoint{
+		{Path: "/target/rw", Opts: []string{"rw", "relatime"}},
+		{Path: "/target/ro", Opts: []string{"ro", "relatime"}},
+		{Path: "/target/covered", Opts: []string{"rw"}},
+		{Path: "/target/covered", Opts: []string{"ro"}},
+	})
+	for path, want := range map[string]bool{"/target/rw": true, "/target/ro": false, "/target/covered": false, "/target/none": false} {
+		if got := isMountedWritable(path); got != want {
+			t.Errorf("%s: %v, want %v", path, got, want)
+		}
 	}
 }

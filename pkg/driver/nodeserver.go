@@ -334,17 +334,17 @@ func (ns *NodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublis
 	// When pod uses a volume in read-only mode, k8s will automatically
 	// mount the volume as a read-only file system. The mountOptions of the
 	// PersistentVolume arrive as mount flags.
-	readOnly := req.GetReadonly() || slices.Contains(req.GetVolumeCapability().GetMount().GetMountFlags(), "ro")
+	readOnly := req.GetReadonly()
+	if !readOnly && slices.Contains(req.GetVolumeCapability().GetMount().GetMountFlags(), "ro") {
+		// A pod keeps the writable mount of a driver that did not read the flags.
+		readOnly = !isMountedWritableFn(targetPath)
+	}
 	vol := volume.(*Volume)
 	if _, own := vol.podMounts.Load(targetPath); vol.stagingLost && !own {
 		return nil, status.Errorf(codes.Unavailable, "volume %s is not staged at %s until recovery mounts it again", volumeID, stagingTargetPath)
 	}
-	if recorded, ok := vol.publishPaths.Load(targetPath); ok && recorded.(bool) != readOnly {
-		if recorded.(bool) != req.GetReadonly() {
-			return nil, status.Errorf(codes.AlreadyExists, "volume %s is published at %s with readonly=%v", volumeID, targetPath, recorded)
-		}
-		// Published before the driver read mount flags: the pod keeps its mount.
-		readOnly = false
+	if recorded, ok := vol.publishPaths.Load(targetPath); ok && recorded.(bool) != readOnly && recorded.(bool) != req.GetReadonly() {
+		return nil, status.Errorf(codes.AlreadyExists, "volume %s is published at %s with readonly=%v", volumeID, targetPath, recorded)
 	}
 	source, err := ns.publish(vol, stagingTargetPath, targetPath, readOnly)
 	if err != nil {
