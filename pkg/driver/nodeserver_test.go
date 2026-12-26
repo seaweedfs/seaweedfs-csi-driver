@@ -6,6 +6,7 @@ package driver
 import (
 	"context"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -14,6 +15,8 @@ import (
 	"time"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
+	"github.com/seaweedfs/seaweedfs/weed/pb/mount_pb"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"k8s.io/mount-utils"
@@ -278,6 +281,135 @@ func TestNodeStageVolumeHoldsOffOrphanSweep(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("NodeStageVolume: %v", err)
+	}
+}
+
+// A restarted node plugin tracks no volume, while their weed mounts and local
+// sockets are still there.
+func TestNodeExpandVolumeUntracked(t *testing.T) {
+	ns := newTestNodeServer(t, &fakeMounter{})
+	// t.TempDir is too long for a unix socket.
+	dir, err := os.MkdirTemp("", "ex")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	ns.Driver.volumeSocketDir = dir
+
+	listener, err := net.Listen("unix", GetLocalSocket(dir, stagedVolumeID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	recorder := &quotaRecorder{capacities: make(chan int64, 1)}
+	server := grpc.NewServer()
+	mount_pb.RegisterSeaweedMountServer(server, recorder)
+	go server.Serve(listener)
+	t.Cleanup(server.Stop)
+
+	expand := func(volumeID string) error {
+		_, err := ns.NodeExpandVolume(context.Background(), &csi.NodeExpandVolumeRequest{
+			VolumeId:      volumeID,
+			VolumePath:    "/target",
+			CapacityRange: &csi.CapacityRange{RequiredBytes: 5 << 30},
+		})
+		return err
+	}
+
+	if err := expand(stagedVolumeID); err != nil {
+		t.Fatalf("expand: %v", err)
+	}
+	select {
+	case got := <-recorder.capacities:
+		if got != 5<<30 {
+			t.Errorf("the mount was told capacity %d, want %d", got, int64(5<<30))
+		}
+	default:
+		t.Error("the mount was not told the new capacity")
+	}
+
+	// a pod with a weed mount of its own, and no staging mount
+	podListener, err := net.Listen("unix", GetLocalSocket(dir, podMountName("pod-only", "/target")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	podRecorder := &quotaRecorder{capacities: make(chan int64, 1)}
+	podServer := grpc.NewServer()
+	mount_pb.RegisterSeaweedMountServer(podServer, podRecorder)
+	go podServer.Serve(podListener)
+	t.Cleanup(podServer.Stop)
+	if err := expand("pod-only"); err != nil {
+		t.Fatalf("expand of a volume with only a pod's mount: %v", err)
+	}
+	select {
+	case got := <-podRecorder.capacities:
+		if got != 5<<30 {
+			t.Errorf("the pod's mount was told capacity %d, want %d", got, int64(5<<30))
+		}
+	default:
+		t.Error("the pod's mount was not told the new capacity")
+	}
+
+	// a staging mount and a pod's own mount are both told
+	bothRecorders := make(map[string]*quotaRecorder)
+	for _, name := range []string{"both", podMountName("both", "/target")} {
+		listener, err := net.Listen("unix", GetLocalSocket(dir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		bothRecorders[name] = &quotaRecorder{capacities: make(chan int64, 1)}
+		server := grpc.NewServer()
+		mount_pb.RegisterSeaweedMountServer(server, bothRecorders[name])
+		go server.Serve(listener)
+		t.Cleanup(server.Stop)
+	}
+	if err := expand("both"); err != nil {
+		t.Fatalf("expand of a volume with a staging and a pod's mount: %v", err)
+	}
+	for name, recorder := range bothRecorders {
+		select {
+		case got := <-recorder.capacities:
+			if got != 5<<30 {
+				t.Errorf("mount %q was told capacity %d, want %d", name, got, int64(5<<30))
+			}
+		default:
+			t.Errorf("mount %q was not told the new capacity", name)
+		}
+	}
+
+	if err := expand("/buckets/not-on-this-node"); status.Code(err) != codes.NotFound {
+		t.Errorf("expand of a volume without a mount: %v, want NotFound", err)
+	}
+
+	// left behind by a mount that is gone
+	if err := os.WriteFile(GetLocalSocket(dir, "stale"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := expand("stale"); status.Code(err) != codes.Internal {
+		t.Errorf("expand of a volume whose mount does not answer: %v, want Internal", err)
+	}
+
+	// a staging mount that is gone does not keep the pod's own mount small
+	if err := os.WriteFile(GetLocalSocket(dir, "stale-staging"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	podListener, err = net.Listen("unix", GetLocalSocket(dir, podMountName("stale-staging", "/target")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	podServer = grpc.NewServer()
+	mount_pb.RegisterSeaweedMountServer(podServer, podRecorder)
+	go podServer.Serve(podListener)
+	t.Cleanup(podServer.Stop)
+	if err := expand("stale-staging"); status.Code(err) != codes.Internal {
+		t.Errorf("expand of a volume whose staging mount does not answer: %v, want Internal", err)
+	}
+	select {
+	case got := <-podRecorder.capacities:
+		if got != 5<<30 {
+			t.Errorf("the pod's mount was told capacity %d, want %d", got, int64(5<<30))
+		}
+	default:
+		t.Error("the pod's mount was not told the new capacity while the staging mount does not answer")
 	}
 }
 
