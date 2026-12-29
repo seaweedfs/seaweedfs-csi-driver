@@ -137,7 +137,7 @@ func (ns *NodeServer) takeOverStaging(vol *Volume) error {
 	if err != nil {
 		return err
 	}
-	vol.unmounter, vol.adopted = unmounter, false
+	vol.unmounter = unmounter
 	vol.mountEndpoint = ns.Driver.mountEndpoint
 	glog.Infof("volume %s: the mount service at %s took over the mount at %s from %q", vol.VolumeId, ns.Driver.mountEndpoint, vol.StagedPath, from)
 	if err := ns.saveMountState(vol); err != nil {

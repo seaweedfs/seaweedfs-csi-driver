@@ -74,13 +74,18 @@ func isOctalDigit(c byte) bool { return c >= '0' && c <= '7' }
 // wait on it unbounded. A var so tests can shorten it.
 var statfsProbeTimeout = defaultHealthCheckTimeout
 
+// hungMountAfter is how long one statfs may go unanswered before the mount
+// counts as hung. A var so tests can shorten it.
+var hungMountAfter = 5 * time.Minute
+
 // statfsProbe is one in-flight statfs syscall for a path. Callers that
 // arrive while it is still blocked attach to it instead of spawning
 // another syscall goroutine, so a permanently hung daemon cannot
 // accumulate one blocked goroutine per sweep or CSI retry.
 type statfsProbe struct {
-	done chan struct{}
-	err  error
+	started time.Time
+	done    chan struct{}
+	err     error
 }
 
 var statfsProbes sync.Map // map[string]*statfsProbe
@@ -96,7 +101,7 @@ var statfsProbes sync.Map // map[string]*statfsProbe
 // the in-flight result describes the old mount and must not be reused
 // for the new one.
 func probeStatfs(path string) (error, bool) {
-	p, loaded := statfsProbes.LoadOrStore(path, &statfsProbe{done: make(chan struct{})})
+	p, loaded := statfsProbes.LoadOrStore(path, &statfsProbe{started: time.Now(), done: make(chan struct{})})
 	probe := p.(*statfsProbe)
 	if !loaded {
 		go func() {
@@ -129,6 +134,25 @@ func probeStatfs(path string) (error, bool) {
 // its own when the syscall returns; it just stops absorbing new callers.
 func resetStatfsProbe(path string) {
 	statfsProbes.Delete(path)
+}
+
+// mayStillServe reports whether path is a mount whose daemon may still answer
+// the programs that use it. A probe that timed out does not tell a slow daemon
+// from a hung one: only an errno that says the daemon is gone, or a statfs that
+// is unanswered for hungMountAfter, shows that it does not.
+func mayStillServe(path string) bool {
+	err, probed := probeStatfs(path)
+	if probed && mount.IsCorruptedMnt(err) {
+		return false
+	}
+	if !probed {
+		if p, pending := statfsProbes.Load(path); pending && time.Since(p.(*statfsProbe).started) >= hungMountAfter {
+			return false
+		}
+	}
+	// A pending probe may be in a mount that has been detached since.
+	notMnt, err := isLikelyNotMountPointFn(path)
+	return err == nil && !notMnt
 }
 
 // isStagingPathHealthy checks if the staging path has a healthy FUSE mount.
@@ -176,7 +200,7 @@ func isStagingPathHealthy(stagingPath string) bool {
 	// after the daemon is gone; statfs reaches the daemon, so a
 	// corrupted-mount errno here proves the mount is dead. The probe is
 	// bounded: a hung daemon is not a usable mount either, so a timeout
-	// reports unhealthy — the cleanup guards downstream still refuse to
+	// reports unhealthy — the guards downstream still refuse to stop or
 	// remove a live mount.
 	statfsErr, probed := probeStatfs(stagingPath)
 	if !probed {

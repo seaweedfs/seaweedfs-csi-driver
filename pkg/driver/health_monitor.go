@@ -457,11 +457,11 @@ func (ns *NodeServer) replaceDeadStaging(volumeID string, vol *Volume) bool {
 	// Step 1: Manager-level unmount. cleanupStagingFn only does a host
 	// unmount + RemoveAll, leaving the manager thinking the volume is
 	// still mounted, so the follow-up Mount would no-op onto a dead path.
-	if vol.adopted {
-		if notMnt, err := isLikelyNotMountPointFn(stagingPath); err == nil && !notMnt && !isDeadMount(stagingPath) {
-			glog.Errorf("health monitor: refusing to stop the adopted mount of volume %s at %s — its daemon still answers; aborting recovery", volumeID, stagingPath)
-			return false
-		}
+	// It ends the weed mount for every pod that uses the volume, so not
+	// while the weed mount may only be slow.
+	if mayStillServe(stagingPath) {
+		glog.Errorf("health monitor: refusing to stop the mount of volume %s at %s — its daemon still answers or may only be slow; aborting recovery", volumeID, stagingPath)
+		return false
 	}
 	if vol.unmounter != nil {
 		if err := vol.unmounter.Unmount(); err != nil {
@@ -501,6 +501,8 @@ func (ns *NodeServer) replaceDeadStaging(volumeID string, vol *Volume) bool {
 		glog.Errorf("health monitor: failed to cleanup stale staging for volume %s: %v", volumeID, err)
 		return false
 	}
+	// Someone else may have detached the old mount, with a probe still in it.
+	resetStatfsProbe(stagingPath)
 
 	// Step 3: Re-stage with a fresh FUSE mount.
 	newVol, err := ns.stageNewVolume(volumeID, stagingPath, vol.volContext, vol.readOnly)

@@ -618,9 +618,6 @@ func TestPublishRestagesUnusedStagingOfAnotherService(t *testing.T) {
 	if asked != 2 {
 		t.Errorf("asked the mount service %d times, want twice: the new staging mount is its own", asked)
 	}
-	if tracked, _ := ns.volumes.Load(stagedVolumeID); tracked.(*Volume).adopted {
-		t.Error("the staging mount that this node plugin made is tracked as an adopted one")
-	}
 	if state := readMountState(t, stateDir); state.MountEndpoint != currentEndpoint || len(state.PodMounts) != 0 {
 		t.Errorf("recorded the staging mount for %q with pod mounts %v, want %s and none", state.MountEndpoint, state.PodMounts, currentEndpoint)
 	}
