@@ -104,6 +104,7 @@ func probeStatfs(path string) (error, bool) {
 	p, loaded := statfsProbes.LoadOrStore(path, &statfsProbe{started: time.Now(), done: make(chan struct{})})
 	probe := p.(*statfsProbe)
 	if !loaded {
+		statfs := statfsFn
 		go func() {
 			defer func() {
 				if r := recover(); r != nil {
@@ -118,7 +119,7 @@ func probeStatfs(path string) (error, bool) {
 				statfsProbes.CompareAndDelete(path, probe)
 				close(probe.done)
 			}()
-			probe.err = statfsFn(path)
+			probe.err = statfs(path)
 		}()
 	}
 	select {
