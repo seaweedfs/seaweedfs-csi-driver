@@ -136,23 +136,28 @@ func resetStatfsProbe(path string) {
 	statfsProbes.Delete(path)
 }
 
-// mayStillServe reports whether path is a mount whose daemon may still answer
-// the programs that use it. A probe that timed out does not tell a slow daemon
-// from a hung one: only an errno that says the daemon is gone, or a statfs that
-// is unanswered for hungMountAfter, shows that it does not.
-func mayStillServe(path string) bool {
+// daemonState is what a statfs probe of a mount says about its daemon.
+type daemonState int
+
+const (
+	daemonAnswers daemonState = iota // or nothing is mounted at the path
+	daemonGone
+	daemonSlow // a probe that timed out does not tell it from a hung one
+	daemonHung // a statfs is unanswered for hungMountAfter
+)
+
+func probeDaemon(path string) daemonState {
 	err, probed := probeStatfs(path)
 	if probed && mount.IsCorruptedMnt(err) {
-		return false
+		return daemonGone
 	}
-	if !probed {
-		if p, pending := statfsProbes.Load(path); pending && time.Since(p.(*statfsProbe).started) >= hungMountAfter {
-			return false
-		}
+	if probed {
+		return daemonAnswers
 	}
-	// A pending probe may be in a mount that has been detached since.
-	notMnt, err := isLikelyNotMountPointFn(path)
-	return err == nil && !notMnt
+	if p, pending := statfsProbes.Load(path); pending && time.Since(p.(*statfsProbe).started) >= hungMountAfter {
+		return daemonHung
+	}
+	return daemonSlow
 }
 
 // isStagingPathHealthy checks if the staging path has a healthy FUSE mount.

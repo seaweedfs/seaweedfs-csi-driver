@@ -639,14 +639,20 @@ func TestHealthMonitorKeepsAMountThatMayOnlyBeSlow(t *testing.T) {
 		answers   bool
 		err       error
 		hungAfter time.Duration
+		unknown   bool // to its mount service, which leaves it
 		detached  bool // by someone else
+		statErr   error
 		replaced  bool
 	}{
-		{"it answers by now", true, nil, time.Hour, false, false},
-		{"it has not answered yet", false, nil, time.Hour, false, false},
-		{"it has not answered for long", false, nil, 80 * time.Millisecond, false, true},
-		{"its daemon is gone", true, syscall.ENOTCONN, time.Hour, false, true},
-		{"it was detached while a probe waits for it", false, nil, time.Hour, true, true},
+		{name: "it answers by now", answers: true, hungAfter: time.Hour},
+		{name: "it has not answered yet", hungAfter: time.Hour},
+		{name: "it has not answered for long", hungAfter: 80 * time.Millisecond, replaced: true},
+		{name: "it has not answered for long, and its mount service does not know it", hungAfter: 80 * time.Millisecond, unknown: true, replaced: true},
+		{name: "its daemon is gone", answers: true, err: syscall.ENOTCONN, hungAfter: time.Hour, replaced: true},
+		{name: "it was detached while a probe waits for it", hungAfter: time.Hour, detached: true, replaced: true},
+		{name: "it answers, but its path cannot be looked at now", answers: true, statErr: syscall.ENOMEM, hungAfter: time.Hour},
+		{name: "its path is gone", answers: true, statErr: syscall.ENOENT, hungAfter: time.Hour, detached: true, replaced: true},
+		{name: "its path is a dead mount", answers: true, statErr: syscall.ENOTCONN, hungAfter: time.Hour, replaced: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			state := newFakeMountState()
@@ -670,23 +676,43 @@ func TestHealthMonitorKeepsAMountThatMayOnlyBeSlow(t *testing.T) {
 				return newMounter(volumeID, readOnly, driver, volContext)
 			}
 
-			origMountPoint, origStatfs := isLikelyNotMountPointFn, statfsFn
+			var lazilyDetached atomic.Bool
+			mounted := func() bool {
+				state.mu.Lock()
+				defer state.mu.Unlock()
+				return !tc.detached && !lazilyDetached.Load() && (tc.unknown || state.unstageCalls == 0)
+			}
+			ns.fuseMountsFn = func() (map[string]string, error) {
+				if mounted() {
+					return map[string]string{stagingPath: "0:12"}, nil
+				}
+				return nil, nil
+			}
+			origMountPoint, origStatfs, origLazy := isLikelyNotMountPointFn, statfsFn, lazyUnmount
 			origTimeout, origHung := statfsProbeTimeout, hungMountAfter
 			statfsProbeTimeout, hungMountAfter = 50*time.Millisecond, tc.hungAfter
 			release := make(chan struct{})
 			t.Cleanup(func() {
 				close(release)
 				resetStatfsProbe(stagingPath)
-				isLikelyNotMountPointFn, statfsFn = origMountPoint, origStatfs
+				isLikelyNotMountPointFn, statfsFn, lazyUnmount = origMountPoint, origStatfs, origLazy
 				statfsProbeTimeout, hungMountAfter = origTimeout, origHung
 			})
 			isLikelyNotMountPointFn = func(p string) (bool, error) {
 				if p != stagingPath {
 					return origMountPoint(p)
 				}
-				state.mu.Lock()
-				defer state.mu.Unlock()
-				return state.unstageCalls > 0 || tc.detached, nil
+				if mounted() && !tc.answers {
+					t.Error("asked for the attributes of a mount that does not answer, which may never return")
+				}
+				return !mounted(), tc.statErr
+			}
+			lazyUnmount = func(string) error {
+				if !mounted() {
+					return syscall.EINVAL
+				}
+				lazilyDetached.Store(true)
+				return nil
 			}
 			statfsFn = func(string) error {
 				if !tc.answers {
@@ -701,10 +727,11 @@ func TestHealthMonitorKeepsAMountThatMayOnlyBeSlow(t *testing.T) {
 				ns.recoveryWg.Wait()
 			}
 
+			still := mounted()
 			state.mu.Lock()
 			defer state.mu.Unlock()
-			if replaced := state.stageCalls > 1; replaced != tc.replaced {
-				t.Errorf("the volume was staged %d time(s), want the mount replaced: %v", state.stageCalls, tc.replaced)
+			if replaced := state.stageCalls > 1; replaced != tc.replaced || still == tc.replaced {
+				t.Errorf("the volume was staged %d time(s) and its old mount is there: %v, want the mount replaced: %v", state.stageCalls, still, tc.replaced)
 			}
 			if !tc.replaced && state.unstageCalls+state.cleanupCalls != 0 {
 				t.Errorf("a mount that may serve was stopped %d time(s), and its path cleaned up %d time(s)", state.unstageCalls, state.cleanupCalls)

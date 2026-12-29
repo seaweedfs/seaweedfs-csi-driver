@@ -1,8 +1,10 @@
 package driver
 
 import (
+	"errors"
 	"os"
 	"runtime/debug"
+	"syscall"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -458,8 +460,20 @@ func (ns *NodeServer) replaceDeadStaging(volumeID string, vol *Volume) bool {
 	// unmount + RemoveAll, leaving the manager thinking the volume is
 	// still mounted, so the follow-up Mount would no-op onto a dead path.
 	// It ends the weed mount for every pod that uses the volume, so not
-	// while the weed mount may only be slow.
-	if mayStillServe(stagingPath) {
+	// while the weed mount may only be slow. Of a daemon that does not
+	// answer, the mount table says whether it still has the path: before
+	// Linux 4.20 a stat of the root of a mount can wait for the daemon.
+	_, listed := mounts[stagingPath]
+	listed = listed || err != nil
+	daemon := probeDaemon(stagingPath)
+	mayServe := daemon == daemonSlow && listed
+	if daemon == daemonAnswers {
+		// With an error that says neither that the path is gone nor that the
+		// mount is dead, there may be one that serves.
+		notMnt, err := isLikelyNotMountPointFn(stagingPath)
+		mayServe = err == nil && !notMnt || err != nil && !os.IsNotExist(err) && !mount.IsCorruptedMnt(err)
+	}
+	if mayServe {
 		glog.Errorf("health monitor: refusing to stop the mount of volume %s at %s — its daemon still answers or may only be slow; aborting recovery", volumeID, stagingPath)
 		return false
 	}
@@ -479,7 +493,16 @@ func (ns *NodeServer) replaceDeadStaging(volumeID string, vol *Volume) bool {
 	// RemoveAll on a still-mounted FUSE would delete remote data via
 	// gRPC. FUSE can still be alive here if vol.unmounter was nil
 	// (rebuilt volume) or wait()'s kubeMounter.Unmount silently failed.
-	if notMnt, err := isLikelyNotMountPointFn(stagingPath); err == nil && !notMnt {
+	if daemon == daemonHung && listed {
+		// A mount service that does not know the mount leaves it, without
+		// an error. If it did unmount, nothing is mounted there any more.
+		if err := lazyUnmount(stagingPath); err == nil {
+			glog.Warningf("health monitor: detached the hung staging mount for volume %s at %s", volumeID, stagingPath)
+		} else if !errors.Is(err, syscall.EINVAL) && !os.IsNotExist(err) {
+			glog.Errorf("health monitor: detaching hung staging mount %s for volume %s failed: %v; aborting recovery", stagingPath, volumeID, err)
+			return false
+		}
+	} else if notMnt, err := isLikelyNotMountPointFn(stagingPath); err == nil && !notMnt {
 		// A dead FUSE still looks mounted: the kernel keeps the entry and
 		// serves statx from cached inode attributes, so only a probe that
 		// reaches the daemon tells them apart. A dead mount serves no
