@@ -18,6 +18,8 @@ var mountutil = mount.New("")
 
 var lazyUnmount = mountmanager.LazyUnmount
 
+var forceUnmount = mountmanager.ForceUnmount
+
 var isLikelyNotMountPointFn = mountutil.IsLikelyNotMountPoint
 
 // isMountedWritableFn is isMountedWritable, except in tests.

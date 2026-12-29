@@ -496,7 +496,9 @@ func (ns *NodeServer) replaceDeadStaging(volumeID string, vol *Volume) bool {
 	if daemon == daemonHung && listed {
 		// A mount service that does not know the mount leaves it, without
 		// an error. If it did unmount, nothing is mounted there any more.
-		if err := lazyUnmount(stagingPath); err == nil {
+		// The containers still have the mount: it must fail there, or they
+		// are not given the new one.
+		if err := forceUnmount(stagingPath); err == nil {
 			glog.Warningf("health monitor: detached the hung staging mount for volume %s at %s", volumeID, stagingPath)
 		} else if !errors.Is(err, syscall.EINVAL) && !os.IsNotExist(err) {
 			glog.Errorf("health monitor: detaching hung staging mount %s for volume %s failed: %v; aborting recovery", stagingPath, volumeID, err)

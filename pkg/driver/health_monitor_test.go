@@ -676,11 +676,11 @@ func TestHealthMonitorKeepsAMountThatMayOnlyBeSlow(t *testing.T) {
 				return newMounter(volumeID, readOnly, driver, volContext)
 			}
 
-			var lazilyDetached atomic.Bool
+			var forcedOff atomic.Bool
 			mounted := func() bool {
 				state.mu.Lock()
 				defer state.mu.Unlock()
-				return !tc.detached && !lazilyDetached.Load() && (tc.unknown || state.unstageCalls == 0)
+				return !tc.detached && !forcedOff.Load() && (tc.unknown || state.unstageCalls == 0)
 			}
 			ns.fuseMountsFn = func() (map[string]string, error) {
 				if mounted() {
@@ -688,14 +688,14 @@ func TestHealthMonitorKeepsAMountThatMayOnlyBeSlow(t *testing.T) {
 				}
 				return nil, nil
 			}
-			origMountPoint, origStatfs, origLazy := isLikelyNotMountPointFn, statfsFn, lazyUnmount
+			origMountPoint, origStatfs, origForce := isLikelyNotMountPointFn, statfsFn, forceUnmount
 			origTimeout, origHung := statfsProbeTimeout, hungMountAfter
 			statfsProbeTimeout, hungMountAfter = 50*time.Millisecond, tc.hungAfter
 			release := make(chan struct{})
 			t.Cleanup(func() {
 				close(release)
 				resetStatfsProbe(stagingPath)
-				isLikelyNotMountPointFn, statfsFn, lazyUnmount = origMountPoint, origStatfs, origLazy
+				isLikelyNotMountPointFn, statfsFn, forceUnmount = origMountPoint, origStatfs, origForce
 				statfsProbeTimeout, hungMountAfter = origTimeout, origHung
 			})
 			isLikelyNotMountPointFn = func(p string) (bool, error) {
@@ -707,11 +707,11 @@ func TestHealthMonitorKeepsAMountThatMayOnlyBeSlow(t *testing.T) {
 				}
 				return !mounted(), tc.statErr
 			}
-			lazyUnmount = func(string) error {
+			forceUnmount = func(string) error {
 				if !mounted() {
 					return syscall.EINVAL
 				}
-				lazilyDetached.Store(true)
+				forcedOff.Store(true)
 				return nil
 			}
 			statfsFn = func(string) error {
