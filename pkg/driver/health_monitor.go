@@ -477,6 +477,7 @@ func (ns *NodeServer) replaceDeadStaging(volumeID string, vol *Volume) bool {
 		glog.Errorf("health monitor: refusing to stop the mount of volume %s at %s — its daemon still answers or may only be slow; aborting recovery", volumeID, stagingPath)
 		return false
 	}
+	hung := daemon == daemonHung && listed
 	if vol.unmounter != nil {
 		if err := vol.unmounter.Unmount(); err != nil {
 			// Aborting is safer than continuing: RemoveAll on a path the
@@ -486,14 +487,17 @@ func (ns *NodeServer) replaceDeadStaging(volumeID string, vol *Volume) bool {
 			return false
 		}
 		// The mount was detached; an in-flight probe's result describes
-		// the old mount and must not be reused for its replacement.
-		resetStatfsProbe(stagingPath)
+		// the old mount and must not be reused for its replacement. A hung
+		// one may still be there, and a new probe would start its wait again.
+		if !hung {
+			resetStatfsProbe(stagingPath)
+		}
 	}
 
 	// RemoveAll on a still-mounted FUSE would delete remote data via
 	// gRPC. FUSE can still be alive here if vol.unmounter was nil
 	// (rebuilt volume) or wait()'s kubeMounter.Unmount silently failed.
-	if daemon == daemonHung && listed {
+	if hung {
 		// A mount service that does not know the mount leaves it, without
 		// an error. If it did unmount, nothing is mounted there any more.
 		// The containers still have the mount: it must fail there, or they
@@ -504,6 +508,7 @@ func (ns *NodeServer) replaceDeadStaging(volumeID string, vol *Volume) bool {
 			glog.Errorf("health monitor: detaching hung staging mount %s for volume %s failed: %v; aborting recovery", stagingPath, volumeID, err)
 			return false
 		}
+		resetStatfsProbe(stagingPath)
 	} else if notMnt, err := isLikelyNotMountPointFn(stagingPath); err == nil && !notMnt {
 		// A dead FUSE still looks mounted: the kernel keeps the entry and
 		// serves statx from cached inode attributes, so only a probe that

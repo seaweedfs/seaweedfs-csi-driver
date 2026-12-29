@@ -640,6 +640,7 @@ func TestHealthMonitorKeepsAMountThatMayOnlyBeSlow(t *testing.T) {
 		err       error
 		hungAfter time.Duration
 		unknown   bool // to its mount service, which leaves it
+		busy      bool // the first time it is detached
 		detached  bool // by someone else
 		statErr   error
 		replaced  bool
@@ -648,6 +649,7 @@ func TestHealthMonitorKeepsAMountThatMayOnlyBeSlow(t *testing.T) {
 		{name: "it has not answered yet", hungAfter: time.Hour},
 		{name: "it has not answered for long", hungAfter: 80 * time.Millisecond, replaced: true},
 		{name: "it has not answered for long, and its mount service does not know it", hungAfter: 80 * time.Millisecond, unknown: true, replaced: true},
+		{name: "it has not answered for long, and detaching it fails once", hungAfter: 80 * time.Millisecond, unknown: true, busy: true, replaced: true},
 		{name: "its daemon is gone", answers: true, err: syscall.ENOTCONN, hungAfter: time.Hour, replaced: true},
 		{name: "it was detached while a probe waits for it", hungAfter: time.Hour, detached: true, replaced: true},
 		{name: "it answers, but its path cannot be looked at now", answers: true, statErr: syscall.ENOMEM, hungAfter: time.Hour},
@@ -676,7 +678,7 @@ func TestHealthMonitorKeepsAMountThatMayOnlyBeSlow(t *testing.T) {
 				return newMounter(volumeID, readOnly, driver, volContext)
 			}
 
-			var forcedOff atomic.Bool
+			var forcedOff, failed atomic.Bool
 			mounted := func() bool {
 				state.mu.Lock()
 				defer state.mu.Unlock()
@@ -711,6 +713,9 @@ func TestHealthMonitorKeepsAMountThatMayOnlyBeSlow(t *testing.T) {
 				if !mounted() {
 					return syscall.EINVAL
 				}
+				if tc.busy && !failed.Swap(true) {
+					return syscall.EBUSY
+				}
 				forcedOff.Store(true)
 				return nil
 			}
@@ -722,7 +727,7 @@ func TestHealthMonitorKeepsAMountThatMayOnlyBeSlow(t *testing.T) {
 			}
 			state.healthy.Store(false)
 
-			for range 2 {
+			for range 3 {
 				ns.checkAndRecoverVolumes()
 				ns.recoveryWg.Wait()
 			}
