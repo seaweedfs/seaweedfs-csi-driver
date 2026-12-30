@@ -630,50 +630,118 @@ func TestHealthMonitorStillAbortsOnLiveMountpoint(t *testing.T) {
 	}
 }
 
-// A mount adopted after a plugin restart keeps the mount-service unmounter,
-// but a failed health check alone must not stop a daemon that still answers.
-func TestHealthMonitorKeepsLiveAdoptedMount(t *testing.T) {
-	state := newFakeMountState()
-	ns := newNodeServerWithFakes(t, state)
+// Recovery stops the weed mount, which fails what every pod is doing on the
+// volume. A staging mount that did not pass its health check is replaced only
+// when its daemon is gone, or has not answered for hungMountAfter.
+func TestHealthMonitorKeepsAMountThatMayOnlyBeSlow(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		answers   bool
+		err       error
+		hungAfter time.Duration
+		unknown   bool // to its mount service, which leaves it
+		busy      bool // the first time it is detached
+		detached  bool // by someone else
+		statErr   error
+		replaced  bool
+	}{
+		{name: "it answers by now", answers: true, hungAfter: time.Hour},
+		{name: "it has not answered yet", hungAfter: time.Hour},
+		{name: "it has not answered for long", hungAfter: 80 * time.Millisecond, replaced: true},
+		{name: "it has not answered for long, and its mount service does not know it", hungAfter: 80 * time.Millisecond, unknown: true, replaced: true},
+		{name: "it has not answered for long, and detaching it fails once", hungAfter: 80 * time.Millisecond, unknown: true, busy: true, replaced: true},
+		{name: "its daemon is gone", answers: true, err: syscall.ENOTCONN, hungAfter: time.Hour, replaced: true},
+		{name: "it was detached while a probe waits for it", hungAfter: time.Hour, detached: true, replaced: true},
+		{name: "it answers, but its path cannot be looked at now", answers: true, statErr: syscall.ENOMEM, hungAfter: time.Hour},
+		{name: "its path is gone", answers: true, statErr: syscall.ENOENT, hungAfter: time.Hour, detached: true, replaced: true},
+		{name: "its path is a dead mount", answers: true, statErr: syscall.ENOTCONN, hungAfter: time.Hour, replaced: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := newFakeMountState()
+			ns := newNodeServerWithFakes(t, state)
+			stagingPath := filepath.Join(t.TempDir(), "staging")
+			volCtx := map[string]string{"collection": "c"}
+			vol, err := ns.stageNewVolume("vol-1", stagingPath, volCtx, false)
+			if err != nil {
+				t.Fatalf("stageNewVolume: %v", err)
+			}
+			vol.volContext = volCtx
+			if tc.detached {
+				vol.unmounter = nil
+			}
+			ns.volumes.Store("vol-1", vol)
+			newMounter := ns.mounterFactory
+			ns.mounterFactory = func(volumeID string, readOnly bool, driver *SeaweedFsDriver, volContext map[string]string) (Mounter, error) {
+				if _, pending := statfsProbes.Load(stagingPath); pending {
+					t.Error("staged again with a probe of the old mount pending")
+				}
+				return newMounter(volumeID, readOnly, driver, volContext)
+			}
 
-	root := t.TempDir()
-	stagingPath := filepath.Join(root, "staging")
-	volCtx := map[string]string{"collection": "c"}
+			var forcedOff, failed atomic.Bool
+			mounted := func() bool {
+				state.mu.Lock()
+				defer state.mu.Unlock()
+				return !tc.detached && !forcedOff.Load() && (tc.unknown || state.unstageCalls == 0)
+			}
+			ns.fuseMountsFn = func() (map[string]string, error) {
+				if mounted() {
+					return map[string]string{stagingPath: "0:12"}, nil
+				}
+				return nil, nil
+			}
+			origMountPoint, origStatfs, origForce := isLikelyNotMountPointFn, statfsFn, forceUnmount
+			origTimeout, origHung := statfsProbeTimeout, hungMountAfter
+			statfsProbeTimeout, hungMountAfter = 50*time.Millisecond, tc.hungAfter
+			release := make(chan struct{})
+			t.Cleanup(func() {
+				close(release)
+				resetStatfsProbe(stagingPath)
+				isLikelyNotMountPointFn, statfsFn, forceUnmount = origMountPoint, origStatfs, origForce
+				statfsProbeTimeout, hungMountAfter = origTimeout, origHung
+			})
+			isLikelyNotMountPointFn = func(p string) (bool, error) {
+				if p != stagingPath {
+					return origMountPoint(p)
+				}
+				if mounted() && !tc.answers {
+					t.Error("asked for the attributes of a mount that does not answer, which may never return")
+				}
+				return !mounted(), tc.statErr
+			}
+			forceUnmount = func(string) error {
+				if !mounted() {
+					return syscall.EINVAL
+				}
+				if tc.busy && !failed.Swap(true) {
+					return syscall.EBUSY
+				}
+				forcedOff.Store(true)
+				return nil
+			}
+			statfsFn = func(string) error {
+				if !tc.answers {
+					<-release
+				}
+				return tc.err
+			}
+			state.healthy.Store(false)
 
-	vol, err := ns.stageNewVolume("vol-1", stagingPath, volCtx, false)
-	if err != nil {
-		t.Fatalf("stageNewVolume: %v", err)
-	}
-	vol.volContext = volCtx
-	vol.adopted = true
-	ns.volumes.Store("vol-1", vol)
+			for range 3 {
+				ns.checkAndRecoverVolumes()
+				ns.recoveryWg.Wait()
+			}
 
-	origMountPoint := isLikelyNotMountPointFn
-	origStatfs := statfsFn
-	defer func() {
-		isLikelyNotMountPointFn = origMountPoint
-		statfsFn = origStatfs
-	}()
-
-	isLikelyNotMountPointFn = func(p string) (bool, error) {
-		if p == stagingPath {
-			return false, nil
-		}
-		return origMountPoint(p)
-	}
-	statfsFn = func(p string) error { return nil }
-	state.healthy.Store(false)
-
-	ns.checkAndRecoverVolumes()
-	ns.recoveryWg.Wait()
-
-	state.mu.Lock()
-	defer state.mu.Unlock()
-	if state.unstageCalls != 0 {
-		t.Errorf("stopped a live adopted mount through the mount service %d time(s)", state.unstageCalls)
-	}
-	if state.cleanupCalls != 0 {
-		t.Errorf("expected no cleanup against a live mount, got %d", state.cleanupCalls)
+			still := mounted()
+			state.mu.Lock()
+			defer state.mu.Unlock()
+			if replaced := state.stageCalls > 1; replaced != tc.replaced || still == tc.replaced {
+				t.Errorf("the volume was staged %d time(s) and its old mount is there: %v, want the mount replaced: %v", state.stageCalls, still, tc.replaced)
+			}
+			if !tc.replaced && state.unstageCalls+state.cleanupCalls != 0 {
+				t.Errorf("a mount that may serve was stopped %d time(s), and its path cleaned up %d time(s)", state.unstageCalls, state.cleanupCalls)
+			}
+		})
 	}
 }
 

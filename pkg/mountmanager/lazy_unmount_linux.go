@@ -10,3 +10,10 @@ import "golang.org/x/sys/unix"
 func LazyUnmount(target string) error {
 	return unix.Unmount(target, unix.MNT_DETACH)
 }
+
+// ForceUnmount detaches the mount as LazyUnmount does and ends the FUSE
+// connection first, so that every bind of the mount, those in containers
+// too, fails with ENOTCONN instead of waiting for the daemon.
+func ForceUnmount(target string) error {
+	return unix.Unmount(target, unix.MNT_FORCE|unix.MNT_DETACH)
+}

@@ -1,8 +1,10 @@
 package driver
 
 import (
+	"errors"
 	"os"
 	"runtime/debug"
+	"syscall"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -457,12 +459,25 @@ func (ns *NodeServer) replaceDeadStaging(volumeID string, vol *Volume) bool {
 	// Step 1: Manager-level unmount. cleanupStagingFn only does a host
 	// unmount + RemoveAll, leaving the manager thinking the volume is
 	// still mounted, so the follow-up Mount would no-op onto a dead path.
-	if vol.adopted {
-		if notMnt, err := isLikelyNotMountPointFn(stagingPath); err == nil && !notMnt && !isDeadMount(stagingPath) {
-			glog.Errorf("health monitor: refusing to stop the adopted mount of volume %s at %s — its daemon still answers; aborting recovery", volumeID, stagingPath)
-			return false
-		}
+	// It ends the weed mount for every pod that uses the volume, so not
+	// while the weed mount may only be slow. Of a daemon that does not
+	// answer, the mount table says whether it still has the path: before
+	// Linux 4.20 a stat of the root of a mount can wait for the daemon.
+	_, listed := mounts[stagingPath]
+	listed = listed || err != nil
+	daemon := probeDaemon(stagingPath)
+	mayServe := daemon == daemonSlow && listed
+	if daemon == daemonAnswers {
+		// With an error that says neither that the path is gone nor that the
+		// mount is dead, there may be one that serves.
+		notMnt, err := isLikelyNotMountPointFn(stagingPath)
+		mayServe = err == nil && !notMnt || err != nil && !os.IsNotExist(err) && !mount.IsCorruptedMnt(err)
 	}
+	if mayServe {
+		glog.Errorf("health monitor: refusing to stop the mount of volume %s at %s — its daemon still answers or may only be slow; aborting recovery", volumeID, stagingPath)
+		return false
+	}
+	hung := daemon == daemonHung && listed
 	if vol.unmounter != nil {
 		if err := vol.unmounter.Unmount(); err != nil {
 			// Aborting is safer than continuing: RemoveAll on a path the
@@ -472,14 +487,29 @@ func (ns *NodeServer) replaceDeadStaging(volumeID string, vol *Volume) bool {
 			return false
 		}
 		// The mount was detached; an in-flight probe's result describes
-		// the old mount and must not be reused for its replacement.
-		resetStatfsProbe(stagingPath)
+		// the old mount and must not be reused for its replacement. A hung
+		// one may still be there, and a new probe would start its wait again.
+		if !hung {
+			resetStatfsProbe(stagingPath)
+		}
 	}
 
 	// RemoveAll on a still-mounted FUSE would delete remote data via
 	// gRPC. FUSE can still be alive here if vol.unmounter was nil
 	// (rebuilt volume) or wait()'s kubeMounter.Unmount silently failed.
-	if notMnt, err := isLikelyNotMountPointFn(stagingPath); err == nil && !notMnt {
+	if hung {
+		// A mount service that does not know the mount leaves it, without
+		// an error. If it did unmount, nothing is mounted there any more.
+		// The containers still have the mount: it must fail there, or they
+		// are not given the new one.
+		if err := forceUnmount(stagingPath); err == nil {
+			glog.Warningf("health monitor: detached the hung staging mount for volume %s at %s", volumeID, stagingPath)
+		} else if !errors.Is(err, syscall.EINVAL) && !os.IsNotExist(err) {
+			glog.Errorf("health monitor: detaching hung staging mount %s for volume %s failed: %v; aborting recovery", stagingPath, volumeID, err)
+			return false
+		}
+		resetStatfsProbe(stagingPath)
+	} else if notMnt, err := isLikelyNotMountPointFn(stagingPath); err == nil && !notMnt {
 		// A dead FUSE still looks mounted: the kernel keeps the entry and
 		// serves statx from cached inode attributes, so only a probe that
 		// reaches the daemon tells them apart. A dead mount serves no
@@ -501,6 +531,8 @@ func (ns *NodeServer) replaceDeadStaging(volumeID string, vol *Volume) bool {
 		glog.Errorf("health monitor: failed to cleanup stale staging for volume %s: %v", volumeID, err)
 		return false
 	}
+	// Someone else may have detached the old mount, with a probe still in it.
+	resetStatfsProbe(stagingPath)
 
 	// Step 3: Re-stage with a fresh FUSE mount.
 	newVol, err := ns.stageNewVolume(volumeID, stagingPath, vol.volContext, vol.readOnly)
