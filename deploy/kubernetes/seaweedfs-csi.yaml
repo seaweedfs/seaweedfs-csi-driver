@@ -312,11 +312,10 @@ spec:
               value: "seaweedfs-csi-driver"
             - name: MOUNT_ENDPOINT
               value: "unix:///var/lib/seaweedfs-mount/seaweedfs-mount.sock"
-          ports:
           livenessProbe:
             httpGet:
               path: /healthz
-              port: healthz
+              port: 9808
             initialDelaySeconds: 10
             timeoutSeconds: 3
             periodSeconds: 60
@@ -467,11 +466,10 @@ spec:
 
             - name: DRIVER_NAME
               value: "seaweedfs-csi-driver"
-          ports:
           livenessProbe:
             httpGet:
               path: /healthz
-              port: healthz
+              port: 9808
             initialDelaySeconds: 10
             timeoutSeconds: 3
             periodSeconds: 60

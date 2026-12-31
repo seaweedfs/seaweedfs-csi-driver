@@ -7,6 +7,29 @@
 {{- end -}}
 
 {{/*
+The sidecar serves /healthz on the Pod network. Attach the probe to the
+driver so kubelet restarts the driver when the CSI Probe RPC fails.
+*/}}
+{{- define "seaweedfs-csi-driver.driver-liveness-probe" -}}
+livenessProbe:
+  httpGet:
+    path: /healthz
+    port: 9808
+  {{- with .failureThreshold }}
+  failureThreshold: {{ . }}
+  {{- end }}
+  {{- with .initialDelaySeconds }}
+  initialDelaySeconds: {{ . }}
+  {{- end }}
+  {{- with .timeoutSeconds }}
+  timeoutSeconds: {{ . }}
+  {{- end }}
+  {{- with .periodSeconds }}
+  periodSeconds: {{ . }}
+  {{- end }}
+{{- end -}}
+
+{{/*
 Init container that puts the weed of the mount service image on the node: it
 copies /usr/bin/weed to <socketDir>/bin/weed-<first 16 hex digits of its
 sha256> and points the link <socketDir>/bin/weed at that file. The mount
