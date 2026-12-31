@@ -4,7 +4,7 @@ go 1.27.4
 
 require (
 	github.com/container-storage-interface/spec v1.11.0
-	github.com/seaweedfs/seaweedfs v0.0.0-20261226022341-848acc2724f4
+	github.com/seaweedfs/seaweedfs v0.0.0-20261231035457-2aad7ea27b1d
 	golang.org/x/net v0.65.0
 	golang.org/x/sys v0.51.0
 	google.golang.org/grpc v1.87.0-dev
@@ -68,7 +68,7 @@ require (
 	github.com/x448/float16 v0.8.4 // indirect
 	go.yaml.in/yaml/v2 v2.4.4 // indirect
 	go.yaml.in/yaml/v3 v3.0.6 // indirect
-	golang.org/x/crypto v0.61.0 // indirect
+	golang.org/x/crypto v0.62.0 // indirect
 	golang.org/x/image v0.47.0 // indirect
 	golang.org/x/oauth2 v0.38.0 // indirect
 	golang.org/x/sync v0.25.0 // indirect
