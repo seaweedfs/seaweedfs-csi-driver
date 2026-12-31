@@ -84,8 +84,9 @@ spec:
             - name: WEED_V
               value: {{ . | quote }}
             {{- end }}
-          ports:
-
+          {{- with .Values.controller.livenessProbe }}
+          {{- include "seaweedfs-csi-driver.driver-liveness-probe" . | nindent 10 }}
+          {{- end }}
           volumeMounts:
             - name: socket-dir
               mountPath: /var/lib/csi/sockets/pluginproxy/
@@ -240,24 +241,6 @@ spec:
             - name: socket-dir
               mountPath: /var/lib/csi/sockets/pluginproxy/
           resources: {{ toYaml .Values.csiLivenessProbe.resources | nindent 12 }}
-          livenessProbe:
-            httpGet:
-              path: /healthz
-              port: 9808
-            {{- with .Values.controller.livenessProbe }}
-            {{- with .failureThreshold }}
-            failureThreshold: {{ . }}
-            {{- end }}
-            {{- with .initialDelaySeconds }}
-            initialDelaySeconds: {{ . }}
-            {{- end }}
-            {{- with .timeoutSeconds }}
-            timeoutSeconds: {{ . }}
-            {{- end }}
-            {{- with .periodSeconds }}
-            periodSeconds: {{ . }}
-            {{- end }}
-            {{- end }}
         {{- end }}
 
       volumes:
