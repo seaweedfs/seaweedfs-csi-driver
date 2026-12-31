@@ -2,6 +2,16 @@ apiVersion: v1
 entries:
   seaweedfs-csi-driver:
   - apiVersion: v2
+    appVersion: v1.4.45
+    created: "2026-12-31T05:35:28.316922346Z"
+    description: A Helm chart for Kubernetes CSI backed by a SeaweedFS cluster
+    digest: 51d7989942f02c846008ec8399d4986a3fa053825ed2b8d0b6870c9e10a9a64b
+    name: seaweedfs-csi-driver
+    type: application
+    urls:
+    - https://seaweedfs.github.io/seaweedfs-csi-driver/helm/seaweedfs-csi-driver-0.2.52.tgz
+    version: 0.2.52
+  - apiVersion: v2
     appVersion: v1.4.44
     created: "2026-12-21T06:32:18.566035941Z"
     description: A Helm chart for Kubernetes CSI backed by a SeaweedFS cluster
@@ -501,4 +511,4 @@ entries:
     urls:
     - https://seaweedfs.github.io/seaweedfs-csi-driver/helm/seaweedfs-csi-driver-0.1.3.tgz
     version: 0.1.3
-generated: "2026-12-21T06:32:18.564757126Z"
+generated: "2026-12-31T05:35:28.315957594Z"
