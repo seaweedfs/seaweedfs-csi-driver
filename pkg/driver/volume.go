@@ -195,15 +195,7 @@ func setQuota(localSocket string, sizeByte int64) error {
 }
 
 func (vol *Volume) Unpublish(targetPath string) error {
-	// Try unmounting target path and deleting it.
-	if err := mount.CleanupMountPoint(targetPath, mountutil, true); err != nil {
-		return err
-	}
-	// The bind mount was removed; an in-flight probe's result describes
-	// the old mount and must not be reused for its replacement.
-	resetStatfsProbe(targetPath)
-
-	return nil
+	return cleanupPublishPath(targetPath)
 }
 
 func (vol *Volume) AddPublishPath(path string, readOnly bool) {

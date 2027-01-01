@@ -738,8 +738,8 @@ func (ns *NodeServer) NodeUnpublishVolume(ctx context.Context, req *csi.NodeUnpu
 		glog.Warningf("volume %s hasn't been published", volumeID)
 
 		// make sure there is no any garbage
-		if err := mount.CleanupMountPoint(targetPath, mountutil, true); err == nil {
-			resetStatfsProbe(targetPath)
+		if err := cleanupPublishPath(targetPath); err != nil {
+			glog.Warningf("cleaning up %s for volume %s: %v", targetPath, volumeID, err)
 		}
 
 		return &csi.NodeUnpublishVolumeResponse{}, nil
