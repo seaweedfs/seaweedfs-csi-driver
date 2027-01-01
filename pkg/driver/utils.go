@@ -173,6 +173,8 @@ func removeDirContent(path string) error {
 	return nil
 }
 
+// KeyMutex provides a lock per key. A lock stays for good: a caller may still
+// wait for it, and with a new lock the next one would run beside that caller.
 type KeyMutex struct {
 	mutexes sync.Map
 }
@@ -185,10 +187,6 @@ func (km *KeyMutex) GetMutex(key string) *sync.Mutex {
 	m, _ := km.mutexes.LoadOrStore(key, &sync.Mutex{})
 
 	return m.(*sync.Mutex)
-}
-
-func (km *KeyMutex) RemoveMutex(key string) {
-	km.mutexes.Delete(key)
 }
 
 // ParseTopologyKeys splits a comma-separated list of node label keys.

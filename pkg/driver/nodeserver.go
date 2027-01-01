@@ -222,7 +222,6 @@ func (ns *NodeServer) NodeStageVolume(ctx context.Context, req *csi.NodeStageVol
 	if _, err := os.Stat(stagingTargetPath); err == nil || mount.IsCorruptedMnt(err) {
 		glog.Infof("volume %s has stale staging path at %s, cleaning up", volumeID, stagingTargetPath)
 		if err := cleanupStaleStagingPath(stagingTargetPath); err != nil {
-			ns.removeVolumeMutex(volumeID)
 			return nil, status.Errorf(codes.Internal, "failed to cleanup stale staging path %s: %v", stagingTargetPath, err)
 		}
 	}
@@ -233,8 +232,6 @@ func (ns *NodeServer) NodeStageVolume(ctx context.Context, req *csi.NodeStageVol
 	volume, err := ns.stageNewVolume(volumeID, stagingTargetPath, volContext, readOnly)
 	if err != nil {
 		// node stage is unsuccessful
-		ns.removeVolumeMutex(volumeID)
-
 		if os.IsPermission(err) {
 			return nil, status.Error(codes.PermissionDenied, err.Error())
 		}
@@ -312,7 +309,6 @@ func (ns *NodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublis
 
 			// Clean up stale staging path if it exists
 			if err := cleanupStaleStagingPath(stagingTargetPath); err != nil {
-				ns.removeVolumeMutex(volumeID)
 				return nil, status.Errorf(codes.Internal, "failed to cleanup stale staging path %s: %v", stagingTargetPath, err)
 			}
 
@@ -322,7 +318,6 @@ func (ns *NodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublis
 
 			newVolume, err := ns.stageNewVolume(volumeID, stagingTargetPath, volContext, readOnly)
 			if err != nil {
-				ns.removeVolumeMutex(volumeID)
 				return nil, status.Errorf(codes.Internal, "failed to re-stage volume: %v", err)
 			}
 
@@ -954,9 +949,6 @@ func (ns *NodeServer) NodeUnstageVolume(ctx context.Context, req *csi.NodeUnstag
 		glog.Warningf("mount state: could not remove record for unstaged volume %s: %v", volumeID, err)
 	}
 
-	// remove mutex on successfull unstage
-	ns.volumeMutexes.RemoveMutex(volumeID)
-
 	glog.Infof("volume %s successfully unstaged from %s", volumeID, stagingTargetPath)
 
 	return &csi.NodeUnstageVolumeResponse{}, nil
@@ -1063,10 +1055,6 @@ func (ns *NodeServer) getVolumeMutex(volumeID string) *sync.Mutex {
 
 func (ns *NodeServer) getStagingPathMutex(stagingPath string) *sync.Mutex {
 	return ns.stagingPathMutexes.GetMutex(filepath.Clean(stagingPath))
-}
-
-func (ns *NodeServer) removeVolumeMutex(volumeID string) {
-	ns.volumeMutexes.RemoveMutex(volumeID)
 }
 
 // stageNewVolume creates and stages a new volume with the given parameters.
