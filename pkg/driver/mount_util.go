@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs-csi-driver/pkg/mountmanager"
@@ -161,6 +162,29 @@ func probeDaemon(path string) daemonState {
 		return daemonHung
 	}
 	return daemonSlow
+}
+
+// cleanupPublishPath unmounts the publish path of a pod that is gone and removes
+// it. The stat and the umount of a mount whose daemon does not answer wait for
+// the daemon, and the caller holds the volume lock, which the recovery of such a
+// mount needs as well. So that bind is detached first, which asks no daemon and
+// leaves the other mounts of the volume alone.
+func cleanupPublishPath(path string) error {
+	if _, answered := probeStatfs(path); !answered {
+		glog.Warningf("the mount at %s does not answer, detaching it", path)
+		// EINVAL: it is detached already, and only the old probe still waits.
+		if err := lazyUnmount(path); err != nil && !errors.Is(err, syscall.EINVAL) && !os.IsNotExist(err) {
+			return fmt.Errorf("detaching %s: %w", path, err)
+		}
+		resetStatfsProbe(path)
+	}
+	if err := mount.CleanupMountPoint(path, mountutil, true); err != nil {
+		return err
+	}
+	// The bind mount was removed; an in-flight probe's result describes
+	// the old mount and must not be reused for its replacement.
+	resetStatfsProbe(path)
+	return nil
 }
 
 // isStagingPathHealthy checks if the staging path has a healthy FUSE mount.
