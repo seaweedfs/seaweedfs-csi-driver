@@ -35,6 +35,8 @@ var statfsFn = func(path string) error {
 // mount process from a dead one when a weed mount process has exited.
 var statfsTimeout = 2 * time.Second
 
+var errStopping = errors.New("the mount service is stopping")
+
 // Manager owns weed mount processes and exposes helpers to start and stop them.
 //
 // Mounts are keyed by target path, so a volume can be mounted at several
@@ -50,6 +52,8 @@ type Manager struct {
 	// are held as well, and mu is always taken after them.
 	mu          sync.Mutex
 	mounts      map[string]*mountEntry // keyed by the cleaned target path
+	stopping    bool                   // set by StopAll, with mu held
+	starting    sync.WaitGroup         // the starts that StopAll waits for; added to with mu held
 	volumeLocks *keyMutex
 	targetLocks *keyMutex
 
@@ -135,14 +139,16 @@ func (m *Manager) Mount(req *MountRequest) (*MountResponse, error) {
 		return nil, err
 	}
 
-	entry, err := m.startMount(req, target)
+	var entry *mountEntry
+	_, err := m.start(func() (_ *weedMountProcess, err error) {
+		if entry, err = m.startMount(req, target); err != nil {
+			return nil, err
+		}
+		return entry.process, nil
+	}, func(*weedMountProcess) { m.mounts[target] = entry })
 	if err != nil {
 		return nil, err
 	}
-
-	m.mu.Lock()
-	m.mounts[target] = entry
-	m.mu.Unlock()
 
 	// Proactively clear the entry once the weed mount process exits,
 	// even if Unmount is never called. Without this, a process that
@@ -298,27 +304,8 @@ func (m *Manager) Unmount(req *UnmountRequest) (*UnmountResponse, error) {
 		return nil, fmt.Errorf("target %s is mounted by volume %s, not %s", target, entry.volumeID, req.VolumeID)
 	}
 
-	// A successor goes first. It is marked as taking the mount over, so it
-	// stops without unmounting, even if the process has handed the mount over
-	// to it by now.
-	successor := entry.successor
-	if successor != nil {
-		if err := successor.stop(weedStopTimeout); err != nil {
-			return nil, err
-		}
-	}
-
-	// Note: We don't explicitly unmount here because weedMountProcess.wait()
-	// handles the unmount when the process terminates (either gracefully or forcefully).
-	// This centralizes unmount logic and avoids potential race conditions.
-	if err := entry.process.stop(weedStopTimeout); err != nil {
+	if err := stopWeeds(target, entry.process, entry.successor); err != nil {
 		return nil, err
-	}
-	// A process that handed the mount over to its successor left the target
-	// to it, and the successor left it alone. Unless a weed of another service
-	// took the mount over and answers for it, nobody serves it now.
-	if successor != nil && entry.process.handedOver && !answersHandover(entry.process.handoverSocket) {
-		unmountAfterExit(target)
 	}
 
 	// Remove cache dir only after process has been successfully stopped
@@ -331,6 +318,89 @@ func (m *Manager) Unmount(req *UnmountRequest) (*UnmountResponse, error) {
 
 	glog.Infof("stopped weed mount process for volume %s at %s", req.VolumeID, target)
 	return &UnmountResponse{}, nil
+}
+
+// stopWeeds stops the process that serves the mount at target, and successor,
+// the one that is taking the mount over from it, if there is one.
+func stopWeeds(target string, process, successor *weedMountProcess) error {
+	// A successor goes first. It is marked as taking the mount over, so it
+	// stops without unmounting, even if the process has handed the mount over
+	// to it by now.
+	// If it does not stop, the process still gets its time to flush.
+	var successorErr error
+	if successor != nil {
+		successorErr = successor.stop(weedStopTimeout)
+	}
+
+	// Note: We don't explicitly unmount here because weedMountProcess.wait()
+	// handles the unmount when the process terminates (either gracefully or forcefully).
+	// This centralizes unmount logic and avoids potential race conditions.
+	if err := errors.Join(successorErr, process.stop(weedStopTimeout)); err != nil {
+		return err
+	}
+	// A process that handed the mount over to its successor left the target
+	// to it, and the successor left it alone. Unless a weed of another service
+	// took the mount over and answers for it, nobody serves it now.
+	if successor != nil && process.handedOver && !answersHandover(process.handoverSocket) {
+		unmountAfterExit(target)
+	}
+	return nil
+}
+
+// start starts a weed mount process with spawn and records it with record, which
+// runs with m.mu held. Once StopAll has begun nothing is started any more, and a
+// process whose start was under way is stopped instead of recorded. StopAll
+// waits for that: the process may have taken a mount over and hold writes.
+func (m *Manager) start(spawn func() (*weedMountProcess, error), record func(*weedMountProcess)) (*weedMountProcess, error) {
+	m.mu.Lock()
+	if m.stopping {
+		m.mu.Unlock()
+		return nil, errStopping
+	}
+	m.starting.Add(1)
+	m.mu.Unlock()
+	defer m.starting.Done()
+
+	process, err := spawn()
+	if err != nil {
+		return nil, err
+	}
+	m.mu.Lock()
+	stopping := m.stopping
+	if !stopping {
+		record(process)
+	}
+	m.mu.Unlock()
+	if !stopping {
+		return process, nil
+	}
+	if err := process.stop(weedStopTimeout); err != nil {
+		glog.Warningf("stopping the weed mount (pid: %d) at %s: %v", process.cmd.Process.Pid, process.target, err)
+	}
+	return nil, errStopping
+}
+
+// StopAll stops every weed mount process of the service and returns once they
+// have exited. The processes end with the service, and one that is killed loses
+// what it has not uploaded yet. All of them are stopped at the same time: the
+// volume locks are not taken, as they would let the mounts of one volume wait
+// for each other, and all of them for a takeover. The cache directories stay for
+// the service that comes next and mounts the volumes again.
+func (m *Manager) StopAll() {
+	var wg sync.WaitGroup
+	m.mu.Lock()
+	m.stopping = true
+	for target, entry := range m.mounts {
+		volumeID, process, successor := entry.volumeID, entry.process, entry.successor
+		wg.Go(func() {
+			if err := stopWeeds(target, process, successor); err != nil {
+				glog.Errorf("stopping the mount of volume %s at %s: %v", volumeID, target, err)
+			}
+		})
+	}
+	m.mu.Unlock()
+	wg.Wait()
+	m.starting.Wait()
 }
 
 // Mounted reports whether this service runs a weed mount process for the

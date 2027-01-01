@@ -86,21 +86,22 @@ func (m *Manager) Takeover(req *MountRequest) (*MountResponse, error) {
 		return nil, fmt.Errorf("creating cache dir: %w", err)
 	}
 
-	process, err := spawnWeedMount(m.weedBinary, "", req.MountArgs, target, req.VolumeID, req.LocalSocket, true)
-	if err != nil {
-		return nil, err
-	}
 	entry := &mountEntry{
 		volumeID:    req.VolumeID,
 		targetPath:  target,
 		cacheDir:    req.CacheDir,
 		localSocket: req.LocalSocket,
 		args:        slices.Clone(req.MountArgs),
-		process:     process,
 	}
-	m.mu.Lock()
-	m.mounts[target] = entry
-	m.mu.Unlock()
+	process, err := m.start(func() (*weedMountProcess, error) {
+		return spawnWeedMount(m.weedBinary, "", req.MountArgs, target, req.VolumeID, req.LocalSocket, true)
+	}, func(process *weedMountProcess) {
+		entry.process = process
+		m.mounts[target] = entry
+	})
+	if err != nil {
+		return nil, err
+	}
 	go m.watchProcessExit(target, entry, process)
 
 	if err := waitForTakeover(process, HandoverSocketPath(req.LocalSocket)); err != nil {
