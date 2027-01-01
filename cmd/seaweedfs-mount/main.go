@@ -40,10 +40,9 @@ func main() {
 	if err != nil {
 		glog.Fatalf("failed to listen on %s: %v", address, err)
 	}
-	defer func() {
-		_ = listener.Close()
-		_ = os.Remove(address)
-	}()
+	// Closing removes the socket. It is not removed again once the mounts have
+	// stopped: by then it can be that of the next service.
+	defer listener.Close()
 
 	manager := mountmanager.NewManager(mountmanager.Config{WeedBinary: *weedBinary})
 
