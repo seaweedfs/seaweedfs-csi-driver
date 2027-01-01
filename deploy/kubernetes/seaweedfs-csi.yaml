@@ -207,6 +207,9 @@ spec:
     spec:
       priorityClassName: system-node-critical
       serviceAccountName: seaweedfs-node-sa
+      # On SIGTERM the service waits until its weed mounts have uploaded what they
+      # still hold; killed earlier, they lose it.
+      terminationGracePeriodSeconds: 90
       containers:
         - name: seaweedfs-mount
           securityContext: 

@@ -82,6 +82,8 @@ func main() {
 		glog.Errorf("server shutdown error: %v", err)
 	}
 
+	manager.StopAll()
+
 	glog.Infof("mount service stopped")
 }
 

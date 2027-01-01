@@ -252,6 +252,10 @@ func (m *Manager) watchProcessExit(target string, entry *mountEntry, process *we
 // request without a target, as older clients send, stops the volume's only
 // mount and fails if the volume is mounted at several targets.
 func (m *Manager) Unmount(req *UnmountRequest) (*UnmountResponse, error) {
+	return m.unmount(req, false)
+}
+
+func (m *Manager) unmount(req *UnmountRequest, keepCache bool) (*UnmountResponse, error) {
 	if req == nil {
 		return nil, errors.New("unmount request is nil")
 	}
@@ -322,8 +326,10 @@ func (m *Manager) Unmount(req *UnmountRequest) (*UnmountResponse, error) {
 	}
 
 	// Remove cache dir only after process has been successfully stopped
-	if err := os.RemoveAll(entry.cacheDir); err != nil {
-		glog.Warningf("failed to remove cache dir %s for volume %s: %v", entry.cacheDir, req.VolumeID, err)
+	if !keepCache {
+		if err := os.RemoveAll(entry.cacheDir); err != nil {
+			glog.Warningf("failed to remove cache dir %s for volume %s: %v", entry.cacheDir, req.VolumeID, err)
+		}
 	}
 
 	// Only remove from state after all cleanup operations succeeded
@@ -331,6 +337,29 @@ func (m *Manager) Unmount(req *UnmountRequest) (*UnmountResponse, error) {
 
 	glog.Infof("stopped weed mount process for volume %s at %s", req.VolumeID, target)
 	return &UnmountResponse{}, nil
+}
+
+// StopAll stops every weed mount process of the service, as Unmount does, and
+// returns once they have exited. The processes end with the service, and one
+// that is killed loses what it has not uploaded yet. The cache directories stay
+// for the service that comes next and mounts the volumes again.
+func (m *Manager) StopAll() {
+	m.mu.Lock()
+	var requests []*UnmountRequest
+	for target, entry := range m.mounts {
+		requests = append(requests, &UnmountRequest{VolumeID: entry.volumeID, TargetPath: target})
+	}
+	m.mu.Unlock()
+
+	var wg sync.WaitGroup
+	for _, req := range requests {
+		wg.Go(func() {
+			if _, err := m.unmount(req, true); err != nil {
+				glog.Errorf("stopping the mount of volume %s at %s: %v", req.VolumeID, req.TargetPath, err)
+			}
+		})
+	}
+	wg.Wait()
 }
 
 // Mounted reports whether this service runs a weed mount process for the

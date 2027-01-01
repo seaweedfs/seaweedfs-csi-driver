@@ -64,3 +64,27 @@ func TestStopKillsWeedThatIgnoresSIGTERM(t *testing.T) {
 		t.Fatal("expected the weed to have been killed")
 	}
 }
+
+// A service that stops lets its weed mounts finish their shutdown: they would be
+// killed with it, and lose what they have not uploaded.
+func TestStopAllWaitsForWeedToFinishShutdown(t *testing.T) {
+	p := startFakeWeedProcess(t, "slowterm")
+	m := NewManager(Config{})
+	cacheDir := t.TempDir()
+	m.mounts[p.target] = &mountEntry{volumeID: "vol", targetPath: p.target, cacheDir: cacheDir, process: p}
+	m.StopAll()
+	select {
+	case <-p.exited:
+	default:
+		t.Fatal("the weed mount still runs")
+	}
+	if p.exitErr != nil {
+		t.Fatalf("weed was cut off instead of exiting by itself: %v", p.exitErr)
+	}
+	if entry := m.getMount(p.target); entry != nil {
+		t.Errorf("the mount at %s is still tracked", p.target)
+	}
+	if _, err := os.Stat(cacheDir); err != nil {
+		t.Errorf("the cache directory is gone: %v", err)
+	}
+}
