@@ -130,21 +130,25 @@ func NewSeaweedFsDriver(name, filer, nodeID, endpoint, mountEndpoint string, ena
 func (n *SeaweedFsDriver) Run() {
 	glog.Info("starting")
 
-	var controller *ControllerServer
+	// A nil *ControllerServer in the interface would not be nil, and the server
+	// would register it.
+	var controller csi.ControllerServer
 	if n.RunController {
 		controller = NewControllerServer(n)
 	}
 
 	var node *NodeServer
+	var nodeService csi.NodeServer
 	if n.RunNode {
 		node = NewNodeServer(n)
+		nodeService = node
 	}
 
 	s := NewNonBlockingGRPCServer()
 	s.Start(n.endpoint,
 		NewIdentityServer(n),
 		controller,
-		node)
+		nodeService)
 
 	stopChan := make(chan os.Signal, 1)
 	signal.Notify(stopChan, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
