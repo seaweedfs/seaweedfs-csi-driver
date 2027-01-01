@@ -66,25 +66,54 @@ func TestStopKillsWeedThatIgnoresSIGTERM(t *testing.T) {
 }
 
 // A service that stops lets its weed mounts finish their shutdown: they would be
-// killed with it, and lose what they have not uploaded.
-func TestStopAllWaitsForWeedToFinishShutdown(t *testing.T) {
-	p := startFakeWeedProcess(t, "slowterm")
+// killed with it, and lose what they have not uploaded. They do not wait for
+// each other, nor for a takeover, which holds the lock of its volume.
+func TestStopAllLetsEveryWeedFinishShutdown(t *testing.T) {
 	m := NewManager(Config{})
+	m.volumeLocks.get("vol").Lock()
 	cacheDir := t.TempDir()
-	m.mounts[p.target] = &mountEntry{volumeID: "vol", targetPath: p.target, cacheDir: cacheDir, process: p}
-	m.StopAll()
+	var processes []*weedMountProcess
+	for range 2 {
+		p := startFakeWeedProcess(t, "slowterm")
+		processes = append(processes, p)
+		m.mounts[p.target] = &mountEntry{volumeID: "vol", targetPath: p.target, cacheDir: cacheDir, process: p}
+	}
+
+	stopped := make(chan struct{})
+	go func() {
+		m.StopAll()
+		close(stopped)
+	}()
 	select {
-	case <-p.exited:
-	default:
-		t.Fatal("the weed mount still runs")
+	case <-stopped:
+	case <-time.After(14 * time.Second):
+		t.Fatal("the mounts of a volume do not stop at the same time")
 	}
-	if p.exitErr != nil {
-		t.Fatalf("weed was cut off instead of exiting by itself: %v", p.exitErr)
-	}
-	if entry := m.getMount(p.target); entry != nil {
-		t.Errorf("the mount at %s is still tracked", p.target)
+	for _, p := range processes {
+		select {
+		case <-p.exited:
+		default:
+			t.Fatal("a weed mount still runs")
+		}
+		if p.exitErr != nil {
+			t.Errorf("weed was cut off instead of exiting by itself: %v", p.exitErr)
+		}
 	}
 	if _, err := os.Stat(cacheDir); err != nil {
 		t.Errorf("the cache directory is gone: %v", err)
+	}
+}
+
+// A weed that was started while the service stops does not serve a mount: it
+// would be killed with the service.
+func TestStoppingServiceTracksNoNewWeed(t *testing.T) {
+	f := newTakeoverFixture(t, "bind", true, nil)
+	f.m.StopAll()
+	defer f.stopTracked(t)
+	if _, err := f.m.Takeover(f.req); err == nil {
+		t.Error("a takeover succeeded although the service is stopping")
+	}
+	if f.m.getMount(f.target) != nil {
+		t.Error("the new weed is tracked")
 	}
 }

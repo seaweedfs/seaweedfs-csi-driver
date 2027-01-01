@@ -98,9 +98,9 @@ func (m *Manager) Takeover(req *MountRequest) (*MountResponse, error) {
 		args:        slices.Clone(req.MountArgs),
 		process:     process,
 	}
-	m.mu.Lock()
-	m.mounts[target] = entry
-	m.mu.Unlock()
+	if err := m.track(process, func() { m.mounts[target] = entry }); err != nil {
+		return nil, err
+	}
 	go m.watchProcessExit(target, entry, process)
 
 	if err := waitForTakeover(process, HandoverSocketPath(req.LocalSocket)); err != nil {

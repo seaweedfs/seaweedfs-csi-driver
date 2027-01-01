@@ -238,9 +238,9 @@ func (m *Manager) startSuccessor(target string, expected *weedMountProcess, bina
 	if err != nil {
 		return nil, nil, err
 	}
-	m.mu.Lock()
-	entry.successor = successor
-	m.mu.Unlock()
+	if err := m.track(successor, func() { entry.successor = successor }); err != nil {
+		return nil, nil, err
+	}
 	return entry, successor, nil
 }
 
