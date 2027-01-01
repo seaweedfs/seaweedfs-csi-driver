@@ -34,8 +34,10 @@ type nonBlockingGRPCServer struct {
 }
 
 func (s *nonBlockingGRPCServer) Start(endpoint string, ids csi.IdentityServer, cs csi.ControllerServer, ns csi.NodeServer) {
-	s.wg.Add(1)
+	// Created here, so that Stop can be called as soon as Start returns.
+	s.server = grpc.NewServer(grpc.UnaryInterceptor(logGRPC))
 
+	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
 		s.serve(endpoint, ids, cs, ns)
@@ -73,23 +75,17 @@ func (s *nonBlockingGRPCServer) serve(endpoint string, ids csi.IdentityServer, c
 		glog.Fatalf("Failed to listen: %v", err)
 	}
 
-	opts := []grpc.ServerOption{
-		grpc.UnaryInterceptor(logGRPC),
-	}
-	server := grpc.NewServer(opts...)
-	s.server = server
-
 	if ids != nil {
-		csi.RegisterIdentityServer(server, ids)
+		csi.RegisterIdentityServer(s.server, ids)
 	}
 	if cs != nil {
-		csi.RegisterControllerServer(server, cs)
+		csi.RegisterControllerServer(s.server, cs)
 	}
 	if ns != nil {
-		csi.RegisterNodeServer(server, ns)
+		csi.RegisterNodeServer(s.server, ns)
 	}
 
 	glog.Infof("Listening for connections on address: %#v", listener.Addr())
 
-	server.Serve(listener)
+	s.server.Serve(listener)
 }

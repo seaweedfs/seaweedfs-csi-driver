@@ -144,14 +144,15 @@ func (n *SeaweedFsDriver) Run() {
 		nodeService = node
 	}
 
+	stopChan := make(chan os.Signal, 1)
+	signal.Notify(stopChan, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+
 	s := NewNonBlockingGRPCServer()
 	s.Start(n.endpoint,
 		NewIdentityServer(n),
 		controller,
 		nodeService)
 
-	stopChan := make(chan os.Signal, 1)
-	signal.Notify(stopChan, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	<-stopChan
 
 	glog.Infof("stopping")
