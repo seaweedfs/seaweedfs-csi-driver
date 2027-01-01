@@ -4,6 +4,7 @@ package mountmanager
 
 import (
 	"os"
+	"os/exec"
 	"testing"
 	"time"
 )
@@ -161,5 +162,29 @@ func TestStopAllWaitsForAWeedThatIsBeingStarted(t *testing.T) {
 	}
 	if err := <-mounted; err == nil {
 		t.Error("a mount succeeded although the service is stopping")
+	}
+}
+
+// A successor whose cleanup hangs does not keep the weed that still serves the
+// mount from being stopped.
+func TestStopAllStopsTheWeedOfASuccessorThatHangs(t *testing.T) {
+	p := startFakeWeedProcess(t, "slowterm")
+	origTimeout := weedStopTimeout
+	weedStopTimeout = time.Second
+	defer func() { weedStopTimeout = origTimeout }()
+	cmd := exec.Command("true")
+	if err := cmd.Run(); err != nil {
+		t.Fatal(err)
+	}
+	successor := &weedMountProcess{cmd: cmd, target: p.target, exited: make(chan struct{}), done: make(chan struct{})}
+	close(successor.exited)
+
+	m := NewManager(Config{})
+	m.mounts[p.target] = &mountEntry{volumeID: "vol", targetPath: p.target, process: p, successor: successor}
+	m.StopAll()
+	select {
+	case <-p.exited:
+	default:
+		t.Error("the weed mount still runs")
 	}
 }

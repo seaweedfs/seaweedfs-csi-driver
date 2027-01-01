@@ -326,16 +326,16 @@ func stopWeeds(target string, process, successor *weedMountProcess) error {
 	// A successor goes first. It is marked as taking the mount over, so it
 	// stops without unmounting, even if the process has handed the mount over
 	// to it by now.
+	// If it does not stop, the process still gets its time to flush.
+	var successorErr error
 	if successor != nil {
-		if err := successor.stop(weedStopTimeout); err != nil {
-			return err
-		}
+		successorErr = successor.stop(weedStopTimeout)
 	}
 
 	// Note: We don't explicitly unmount here because weedMountProcess.wait()
 	// handles the unmount when the process terminates (either gracefully or forcefully).
 	// This centralizes unmount logic and avoids potential race conditions.
-	if err := process.stop(weedStopTimeout); err != nil {
+	if err := errors.Join(successorErr, process.stop(weedStopTimeout)); err != nil {
 		return err
 	}
 	// A process that handed the mount over to its successor left the target
