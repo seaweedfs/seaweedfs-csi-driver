@@ -234,11 +234,10 @@ func (m *Manager) startSuccessor(target string, expected *weedMountProcess, bina
 	if now, err := os.Stat(binary); err != nil || !sameBinary(now, info) {
 		return nil, nil, fmt.Errorf("the weed binary %s changed since it was checked: %w", binary, errNotReplaceable)
 	}
-	successor, err := spawnWeedMount(m.weedBinary, binary, entry.args, target, entry.volumeID, entry.localSocket, true)
+	successor, err := m.start(func() (*weedMountProcess, error) {
+		return spawnWeedMount(m.weedBinary, binary, entry.args, target, entry.volumeID, entry.localSocket, true)
+	}, func(successor *weedMountProcess) { entry.successor = successor })
 	if err != nil {
-		return nil, nil, err
-	}
-	if err := m.track(successor, func() { entry.successor = successor }); err != nil {
 		return nil, nil, err
 	}
 	return entry, successor, nil

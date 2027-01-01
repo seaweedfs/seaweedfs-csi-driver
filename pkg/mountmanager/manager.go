@@ -35,6 +35,8 @@ var statfsFn = func(path string) error {
 // mount process from a dead one when a weed mount process has exited.
 var statfsTimeout = 2 * time.Second
 
+var errStopping = errors.New("the mount service is stopping")
+
 // Manager owns weed mount processes and exposes helpers to start and stop them.
 //
 // Mounts are keyed by target path, so a volume can be mounted at several
@@ -51,6 +53,7 @@ type Manager struct {
 	mu          sync.Mutex
 	mounts      map[string]*mountEntry // keyed by the cleaned target path
 	stopping    bool                   // set by StopAll, with mu held
+	starting    sync.WaitGroup         // the starts that StopAll waits for; added to with mu held
 	volumeLocks *keyMutex
 	targetLocks *keyMutex
 
@@ -136,12 +139,14 @@ func (m *Manager) Mount(req *MountRequest) (*MountResponse, error) {
 		return nil, err
 	}
 
-	entry, err := m.startMount(req, target)
+	var entry *mountEntry
+	_, err := m.start(func() (_ *weedMountProcess, err error) {
+		if entry, err = m.startMount(req, target); err != nil {
+			return nil, err
+		}
+		return entry.process, nil
+	}, func(*weedMountProcess) { m.mounts[target] = entry })
 	if err != nil {
-		return nil, err
-	}
-
-	if err := m.track(entry.process, func() { m.mounts[target] = entry }); err != nil {
 		return nil, err
 	}
 
@@ -342,23 +347,37 @@ func stopWeeds(target string, process, successor *weedMountProcess) error {
 	return nil
 }
 
-// track records a process that has just been started, with m.mu held. Once
-// StopAll has begun the process is stopped instead: StopAll would miss it, and
-// what is written to its mount would be lost with the service.
-func (m *Manager) track(process *weedMountProcess, record func()) error {
+// start starts a weed mount process with spawn and records it with record, which
+// runs with m.mu held. Once StopAll has begun nothing is started any more, and a
+// process whose start was under way is stopped instead of recorded. StopAll
+// waits for that: the process may have taken a mount over and hold writes.
+func (m *Manager) start(spawn func() (*weedMountProcess, error), record func(*weedMountProcess)) (*weedMountProcess, error) {
+	m.mu.Lock()
+	if m.stopping {
+		m.mu.Unlock()
+		return nil, errStopping
+	}
+	m.starting.Add(1)
+	m.mu.Unlock()
+	defer m.starting.Done()
+
+	process, err := spawn()
+	if err != nil {
+		return nil, err
+	}
 	m.mu.Lock()
 	stopping := m.stopping
 	if !stopping {
-		record()
+		record(process)
 	}
 	m.mu.Unlock()
 	if !stopping {
-		return nil
+		return process, nil
 	}
-	if err := process.stop(weedQuickStopTimeout); err != nil {
+	if err := process.stop(weedStopTimeout); err != nil {
 		glog.Warningf("stopping the weed mount (pid: %d) at %s: %v", process.cmd.Process.Pid, process.target, err)
 	}
-	return errors.New("the mount service is stopping")
+	return nil, errStopping
 }
 
 // StopAll stops every weed mount process of the service and returns once they
@@ -381,6 +400,7 @@ func (m *Manager) StopAll() {
 	}
 	m.mu.Unlock()
 	wg.Wait()
+	m.starting.Wait()
 }
 
 // Mounted reports whether this service runs a weed mount process for the

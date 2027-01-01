@@ -117,3 +117,49 @@ func TestStoppingServiceTracksNoNewWeed(t *testing.T) {
 		t.Error("the new weed is tracked")
 	}
 }
+
+// A weed whose start is still under way when the service stops is waited for as
+// well, and gets the time to finish its shutdown.
+func TestStopAllWaitsForAWeedThatIsBeingStarted(t *testing.T) {
+	p := startFakeWeedProcess(t, "slowterm")
+	m := NewManager(Config{})
+	starting, release := make(chan struct{}), make(chan struct{})
+	origStart := startWeedMount
+	startWeedMount = func(string, []string, string, string, string) (*weedMountProcess, error) {
+		close(starting)
+		<-release
+		return p, nil
+	}
+	defer func() { startWeedMount = origStart }()
+
+	mounted := make(chan error, 1)
+	go func() {
+		_, err := m.Mount(newMountRequest(t.TempDir(), "vol", "a"))
+		mounted <- err
+	}()
+	<-starting
+	stopped := make(chan struct{})
+	go func() {
+		m.StopAll()
+		close(stopped)
+	}()
+	for stopping := false; !stopping; time.Sleep(time.Millisecond) {
+		m.mu.Lock()
+		stopping = m.stopping
+		m.mu.Unlock()
+	}
+	close(release)
+
+	<-stopped
+	select {
+	case <-p.exited:
+		if p.exitErr != nil {
+			t.Errorf("weed was cut off instead of exiting by itself: %v", p.exitErr)
+		}
+	default:
+		t.Error("the service stopped while the weed mount still runs")
+	}
+	if err := <-mounted; err == nil {
+		t.Error("a mount succeeded although the service is stopping")
+	}
+}
