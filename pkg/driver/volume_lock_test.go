@@ -36,11 +36,14 @@ func TestUnstageWaitsForAStageThatWaitedForAFailedOne(t *testing.T) {
 
 	go stage()
 	<-mounting
+	lock := ns.getVolumeMutex("vol-1") // what a call that waits now holds on to
 	go stage()
-	time.Sleep(100 * time.Millisecond) // it waits for the lock now
 	result <- errors.New("the filer does not answer")
 	if err := <-stages; err == nil {
 		t.Fatal("the first stage succeeded without a mount")
+	}
+	if ns.getVolumeMutex("vol-1") != lock {
+		t.Error("the failed stage replaced the lock of the volume")
 	}
 	<-mounting
 
@@ -66,5 +69,8 @@ func TestUnstageWaitsForAStageThatWaitedForAFailedOne(t *testing.T) {
 	}
 	if _, ok := ns.volumes.Load("vol-1"); ok {
 		t.Error("the volume is still recorded as staged")
+	}
+	if ns.getVolumeMutex("vol-1") != lock {
+		t.Error("the unstage replaced the lock of the volume")
 	}
 }
