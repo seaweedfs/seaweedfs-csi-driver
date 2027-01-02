@@ -4,7 +4,7 @@ go 1.27.4
 
 require (
 	github.com/container-storage-interface/spec v1.11.0
-	github.com/seaweedfs/seaweedfs v0.0.0-20261231035457-2aad7ea27b1d
+	github.com/seaweedfs/seaweedfs v0.0.0-20270102024700-0a16b09ca27e
 	golang.org/x/net v0.65.0
 	golang.org/x/sys v0.51.0
 	google.golang.org/grpc v1.87.0-dev
@@ -54,9 +54,7 @@ require (
 	github.com/prometheus/client_model v0.6.3 // indirect
 	github.com/prometheus/common v0.72.0 // indirect
 	github.com/prometheus/procfs v0.23.0 // indirect
-	github.com/rwcarlsen/goexif v0.0.0-20190401172101-9e8deecbddbd // indirect
 	github.com/sagikazarmark/locafero v0.11.0 // indirect
-	github.com/seaweedfs/goexif v2.0.0+incompatible // indirect
 	github.com/sourcegraph/conc v0.3.1-0.20240121214520-5f936abd7ae8 // indirect
 	github.com/spf13/afero v1.15.0 // indirect
 	github.com/spf13/cast v1.10.0 // indirect
