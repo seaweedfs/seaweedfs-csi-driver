@@ -1,6 +1,6 @@
 # SEAWEEDFS_COMMIT should match the commit in go.mod for reproducibility
 # Update via: docker build --build-arg SEAWEEDFS_COMMIT=<hash> ...
-ARG SEAWEEDFS_COMMIT=2aad7ea27b1d
+ARG SEAWEEDFS_COMMIT=0a16b09ca27e
 
 FROM golang:1.27-alpine AS builder
 
